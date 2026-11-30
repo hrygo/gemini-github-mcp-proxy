@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import worker, {
+  isTruthyFlag,
   normalizeGitHubMcpContent,
   normalizeGitHubMcpJson,
   normalizeGitHubMcpSseLine,
+  parseMcpProfile,
 } from "../src/index";
 
 const env = {
@@ -525,6 +527,138 @@ describe("Gemini GitHub MCP proxy", () => {
       expect(selectedHeaders.get("x-mcp-tools")).toBe(
         "get_file_contents,delete_file",
       );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("parses MCP profile paths and truthy flags strictly", () => {
+    expect(parseMcpProfile("/mcp")).toEqual({ resourcePath: "/mcp" });
+    expect(parseMcpProfile("/mcp/all")).toEqual({
+      resourcePath: "/mcp/all",
+      toolsets: "all",
+      overrideTools: true,
+    });
+    expect(parseMcpProfile("/mcp/readonly")).toEqual({
+      resourcePath: "/mcp/readonly",
+      readonly: true,
+    });
+    expect(parseMcpProfile("/mcp/x/actions/readonly")).toEqual({
+      resourcePath: "/mcp/x/actions/readonly",
+      toolsets: "actions",
+      readonly: true,
+      overrideTools: true,
+    });
+    expect(parseMcpProfile("/mcp/unknown")).toBeNull();
+    expect(parseMcpProfile("/mcp/x/bad-name")).toBeNull();
+
+    expect(isTruthyFlag("true")).toBe(true);
+    expect(isTruthyFlag("1")).toBe(true);
+    expect(isTruthyFlag("false")).toBe(false);
+    expect(isTruthyFlag("off")).toBe(false);
+    expect(isTruthyFlag("")).toBe(false);
+  });
+
+  it("forwards X-MCP-Toolsets, X-MCP-Readonly, X-MCP-Insiders and supports multi-path profiles", async () => {
+    const { clientId, clientSecret } = await registerClient();
+    const verifier = "test-verifier-with-enough-entropy";
+    const code = await authorizeCode(clientId, verifier);
+    const token = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        code_verifier: verifier,
+        client_id: clientId,
+        client_secret: clientSecret,
+      }),
+    });
+    const accessToken = ((await token.json()) as { access_token: string })
+      .access_token;
+
+    const metaAll = await call("/.well-known/oauth-protected-resource/mcp/all");
+    expect(metaAll.status).toBe(200);
+    expect(await metaAll.json()).toMatchObject({
+      resource: "https://proxy.example/mcp/all",
+    });
+
+    const unauthReadonly = await call("/mcp/readonly", { method: "POST" });
+    expect(unauthReadonly.status).toBe(401);
+    expect(unauthReadonly.headers.get("www-authenticate")).toContain(
+      "/.well-known/oauth-protected-resource/mcp/readonly",
+    );
+
+    const invalidProfile = await call("/mcp/does-not-exist", { method: "POST" });
+    expect(invalidProfile.status).toBe(404);
+
+    const upstreamRequests: Headers[] = [];
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, init?: RequestInit) => {
+        upstreamRequests.push(init?.headers as Headers);
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await worker.fetch(
+        new Request("https://proxy.example/mcp", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${accessToken}`,
+            "content-type": "application/json",
+          },
+          body: "{}",
+        }),
+        {
+          ...env,
+          UPSTREAM_TOOLSETS: "default,actions,projects,labels",
+          UPSTREAM_INSIDERS: "true",
+        },
+      );
+      expect(upstreamRequests[0].get("x-mcp-toolsets")).toBe(
+        "default,actions,projects,labels",
+      );
+      expect(upstreamRequests[0].get("x-mcp-insiders")).toBe("true");
+      expect(upstreamRequests[0].get("x-mcp-readonly")).toBeNull();
+
+      await worker.fetch(
+        new Request("https://proxy.example/mcp/all/readonly", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${accessToken}`,
+            "content-type": "application/json",
+          },
+          body: "{}",
+        }),
+        {
+          ...env,
+          UPSTREAM_TOOLS: "get_file_contents",
+        },
+      );
+      expect(upstreamRequests[1].get("x-mcp-toolsets")).toBe("all");
+      expect(upstreamRequests[1].get("x-mcp-readonly")).toBe("true");
+      expect(upstreamRequests[1].get("x-mcp-tools")).toBeNull();
+
+      await worker.fetch(
+        new Request("https://proxy.example/mcp/x/actions/readonly", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${accessToken}`,
+            "content-type": "application/json",
+          },
+          body: "{}",
+        }),
+        env,
+      );
+      expect(upstreamRequests[2].get("x-mcp-toolsets")).toBe("actions");
+      expect(upstreamRequests[2].get("x-mcp-readonly")).toBe("true");
     } finally {
       vi.unstubAllGlobals();
     }

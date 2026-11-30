@@ -210,21 +210,43 @@ Cloudflare Worker 负责三件事：补齐 Gemini 所需的 OAuth/DCR 与 refres
 
 需要 Secrets、Administration、Packages、Discussions 等能力时，按实际任务增加对应权限。classic PAT 同样可用，能力由所选 scope 决定。
 
-### 可选：主动收窄工具集
+### 工具集（Toolsets）与多路径 Profile
 
-默认完整透传，便于 Gemini 使用 GitHub 的全部能力。需要更聚焦的上下文或更小的工具面时，可显式选择：
+默认配置开启 `default,actions,projects,labels`（透传 `X-MCP-Toolsets`），在覆盖 Repo / Issue / PR / Actions / Projects / Labels 的同时控制上下文体积。你也可以随时热更新，无需重新授权 Gemini Connector：
 
 ```bash
+# 启用上游全部 GitHub MCP toolsets
+gemini-github-mcp setup --toolsets all
+
+# 按需组合 toolsets，或开启只读 / Insiders 模式
+gemini-github-mcp setup --toolsets default,actions,discussions,gists --insiders
+gemini-github-mcp setup --readonly
+
+# 进一步按单个工具名收窄范围（或 --tools all 恢复）
 gemini-github-mcp setup --tools get_file_contents,create_branch,create_or_update_file,create_pull_request
 ```
 
-恢复完整工具集：
+同一个 Worker 还自动提供多路径 Profile（复用同一套 OAuth 鉴权，无需重复部署）：
+
+| MCP 路径 | 行为 | 适用场景 |
+| --- | --- | --- |
+| `/mcp` | 按 `setup` 配置的默认 toolsets / readonly / insiders | 日常主力入口 |
+| `/mcp/all` | 强制 `X-MCP-Toolsets: all` | 需要全量上游工具（Discussions / Governance / Security 等） |
+| `/mcp/readonly` | 强制 `X-MCP-Readonly: true` | 代码审查、问题排查（杜绝误写） |
+| `/mcp/x/<toolset>` | 仅开启单个上游 toolset（可追加 `/readonly`） | 极简上下文专项入口（如 `/mcp/x/actions/readonly`） |
+
+### 桌面端可选补位：零依赖本地 `gh` stdio MCP
+
+对于必须联动本机磁盘工作区（如 `gh pr checkout`）、下载超大 CI 失败日志或调用冷门 `gh api` 的长尾场景，本仓库内置了零外部依赖的本地 stdio MCP 服务（直接调用本机 `/opt/homebrew/bin/gh` 并复用 macOS Keychain 登录态，绕开沙箱隔离与频繁联网弹窗）：
 
 ```bash
-gemini-github-mcp setup --tools all
+# 作为本地自定义 stdio MCP 启动（仅暴露 gh_read 与 gh_write 两个工具）
+gemini-github-mcp local-mcp
+# 或直接指定脚本：node <仓库路径>/scripts/gh-local-mcp.mjs
 ```
 
-在已有部署上仅传入 `--tools`（不带 `--rotate`）只会更新工具范围，保留现有 PAT、授权 PIN 与 Gemini Connector，无需重新授权。工具选择会写入本机非敏感配置，并由后续 `setup --rotate` 沿用；参数采用严格校验，输入有误会直接提示。
+* **`gh_read`**：只读白名单（支持 `run view --log-failed`、`pr checks/diff`、`release list`、`api` GET/GraphQL query 等），内置 ANSI 清洗、`tail_lines` 尾部截取与超长输出截断。
+* **`gh_write`**：写入与本地工作区操作（如 `pr checkout`、`release create`、`run rerun`），默认拦截 `auth login/logout/token` 等凭据命令。
 
 ## 推荐用法
 

@@ -46,8 +46,18 @@ export function normalizeBaseUrl(input) {
   if (url.username || url.password || url.search || url.hash) {
     throw new Error("MCP URL 不能包含用户名、密码、查询参数或片段。");
   }
-  if (url.pathname !== "/" && url.pathname !== "/mcp" && url.pathname !== "/mcp/") {
-    throw new Error("MCP URL 只支持 Worker 根路径或 /mcp。");
+  const normalizedPath =
+    url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : url.pathname;
+  const isValidMcpPath =
+    normalizedPath === "/" ||
+    normalizedPath === "/mcp" ||
+    /^\/mcp\/(?:all|readonly|insiders|all\/readonly|all\/insiders|readonly\/insiders|all\/readonly\/insiders|x\/[a-z0-9_]+(?:\/(?:readonly|insiders)){0,2})$/.test(
+      normalizedPath,
+    );
+  if (!isValidMcpPath) {
+    throw new Error(
+      "MCP URL 只支持 Worker 根路径、/mcp 或合法 Profile 路径（如 /mcp/all、/mcp/readonly、/mcp/x/<toolset>）。",
+    );
   }
   return url.origin;
 }
@@ -108,6 +118,58 @@ export function isSubdomainSetupError(output) {
   );
 }
 
+export const DEFAULT_TOOLSETS = "default,actions,projects,labels";
+
+export const KNOWN_TOOLSETS = new Set([
+  "default",
+  "all",
+  "actions",
+  "code_quality",
+  "code_security",
+  "copilot",
+  "copilot_automations",
+  "copilot_issue_intents",
+  "copilot_spaces",
+  "dependabot",
+  "discussions",
+  "gists",
+  "git",
+  "github_support_docs_search",
+  "governance",
+  "issues",
+  "labels",
+  "notifications",
+  "orgs",
+  "projects",
+  "pull_requests",
+  "repos",
+  "secret_protection",
+  "security_advisories",
+  "stargazers",
+  "users",
+]);
+
+export function normalizeToolsetSelection(input) {
+  if (input === undefined || input === null || input.trim() === "") return null;
+  const items = [
+    ...new Set(
+      input
+        .split(",")
+        .map((value) => value.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ];
+  if (items.length === 0) return null;
+  const invalid = items.filter((item) => !KNOWN_TOOLSETS.has(item));
+  if (invalid.length > 0) {
+    throw new Error(
+      `未知 toolset：${invalid.join(", ")}。可选值包括：default, all, actions, projects, discussions, gists, labels, git, governance, notifications, code_security, dependabot 等。`,
+    );
+  }
+  if (items.includes("all")) return "all";
+  return items.join(",");
+}
+
 export function normalizeToolSelection(input) {
   if (input === undefined || input === null || input.trim() === "") return null;
   if (input.trim().toLowerCase() === "all") return null;
@@ -133,6 +195,9 @@ export function parseSetupOptions(rawArgs) {
     rotate: false,
     pinOnly: false,
     tools: undefined,
+    toolsets: undefined,
+    readonly: undefined,
+    insiders: undefined,
   };
 
   for (let index = 0; index < rawArgs.length; index += 1) {
@@ -147,6 +212,22 @@ export function parseSetupOptions(rawArgs) {
     }
     if (value === "--pin-only") {
       options.pinOnly = true;
+      continue;
+    }
+    if (value === "--readonly") {
+      options.readonly = true;
+      continue;
+    }
+    if (value === "--no-readonly") {
+      options.readonly = false;
+      continue;
+    }
+    if (value === "--insiders") {
+      options.insiders = true;
+      continue;
+    }
+    if (value === "--no-insiders") {
+      options.insiders = false;
       continue;
     }
     if (value === "--tools" || value.startsWith("--tools=")) {
@@ -166,14 +247,41 @@ export function parseSetupOptions(rawArgs) {
       if (!inline) index += 1;
       continue;
     }
+    if (value === "--toolsets" || value.startsWith("--toolsets=")) {
+      if (options.toolsets !== undefined) {
+        throw new Error("--toolsets 只能指定一次。");
+      }
+      const inline = value.startsWith("--toolsets=");
+      const selected = inline
+        ? value.slice("--toolsets=".length)
+        : rawArgs[index + 1];
+      if (
+        selected === undefined ||
+        selected.trim() === "" ||
+        (!inline && selected.startsWith("--"))
+      ) {
+        throw new Error(
+          "--toolsets 缺少参数值。使用 --toolsets all、default 或逗号分隔的 toolset 列表（如 default,actions,projects,labels）。",
+        );
+      }
+      options.toolsets = selected;
+      if (!inline) index += 1;
+      continue;
+    }
     throw new Error(`未知参数：${value}。运行 gemini-github-mcp setup --help 查看用法。`);
   }
+
+  const hasUpstreamFlags =
+    options.tools !== undefined ||
+    options.toolsets !== undefined ||
+    options.readonly !== undefined ||
+    options.insiders !== undefined;
 
   if (options.pinOnly && options.rotate) {
     throw new Error("--pin-only 不能与 --rotate 同时使用。");
   }
-  if (options.pinOnly && options.tools !== undefined) {
-    throw new Error("--pin-only 不能与 --tools 同时使用。");
+  if (options.pinOnly && hasUpstreamFlags) {
+    throw new Error("--pin-only 不能与 --tools / --toolsets / --readonly / --insiders 同时使用。");
   }
 
   return options;

@@ -3,10 +3,87 @@ interface Env {
   ADMIN_PIN: string;
   SIGNING_SECRET: string;
   UPSTREAM_MCP_URL?: string;
+  UPSTREAM_TOOLSETS?: string;
   UPSTREAM_TOOLS?: string;
+  UPSTREAM_READONLY?: string;
+  UPSTREAM_INSIDERS?: string;
   ALLOWED_REDIRECT_PREFIX?: string;
   AUTHORIZE_RATE_LIMITER?: {
     limit(options: { key: string }): Promise<{ success: boolean }>;
+  };
+}
+
+export type McpProfile = {
+  resourcePath: string;
+  toolsets?: string;
+  readonly?: boolean;
+  insiders?: boolean;
+  overrideTools?: boolean;
+};
+
+export function isTruthyFlag(value?: string): boolean {
+  if (!value) return false;
+  const normalized = value.trim().toLowerCase();
+  if (
+    !normalized ||
+    normalized === "false" ||
+    normalized === "f" ||
+    normalized === "no" ||
+    normalized === "n" ||
+    normalized === "0" ||
+    normalized === "off"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function parseMcpProfile(pathname: string): McpProfile | null {
+  const normalized =
+    pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+  if (normalized === "/mcp") {
+    return { resourcePath: "/mcp" };
+  }
+  if (!normalized.startsWith("/mcp/")) return null;
+
+  const segments = normalized.slice("/mcp/".length).split("/").filter(Boolean);
+  if (segments.length === 0) return { resourcePath: "/mcp" };
+
+  let index = 0;
+  let toolsets: string | undefined;
+  let overrideTools = false;
+  let readonly = false;
+  let insiders = false;
+
+  if (segments[0] === "all") {
+    toolsets = "all";
+    overrideTools = true;
+    index = 1;
+  } else if (segments[0] === "x") {
+    const singleToolset = segments[1];
+    if (!singleToolset || !/^[a-z0-9_]+$/.test(singleToolset)) return null;
+    toolsets = singleToolset;
+    overrideTools = true;
+    index = 2;
+  }
+
+  for (; index < segments.length; index += 1) {
+    const flag = segments[index];
+    if (flag === "readonly" && !readonly) {
+      readonly = true;
+    } else if (flag === "insiders" && !insiders) {
+      insiders = true;
+    } else {
+      return null;
+    }
+  }
+
+  return {
+    resourcePath: normalized,
+    ...(toolsets ? { toolsets } : {}),
+    ...(readonly ? { readonly: true } : {}),
+    ...(insiders ? { insiders: true } : {}),
+    ...(overrideTools ? { overrideTools: true } : {}),
   };
 }
 
@@ -457,10 +534,13 @@ function metadataResponse(request: Request): Response {
   });
 }
 
-function protectedResourceResponse(request: Request): Response {
+function protectedResourceResponse(
+  request: Request,
+  resourcePath = "/mcp",
+): Response {
   const baseUrl = new URL(request.url).origin;
   return json({
-    resource: `${baseUrl}/mcp`,
+    resource: `${baseUrl}${resourcePath}`,
     authorization_servers: [baseUrl],
     bearer_methods_supported: ["header"],
   });
@@ -780,27 +860,36 @@ async function tokenRequest(request: Request, env: Env): Promise<Response> {
   );
 }
 
-function unauthorizedMcp(request: Request, detail: string): Response {
+function unauthorizedMcp(
+  request: Request,
+  detail: string,
+  resourcePath = "/mcp",
+): Response {
   const baseUrl = new URL(request.url).origin;
+  const metadataSuffix = resourcePath === "/mcp" ? "" : resourcePath;
   return json(
     { error: "unauthorized", error_description: detail },
     {
       status: 401,
       headers: {
         ...CORS_HEADERS,
-        "www-authenticate": `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`,
+        "www-authenticate": `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource${metadataSuffix}"`,
       },
     },
   );
 }
 
-async function proxyMcp(request: Request, env: Env): Promise<Response> {
+async function proxyMcp(
+  request: Request,
+  env: Env,
+  profile: McpProfile,
+): Promise<Response> {
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
   const authorization = request.headers.get("authorization") ?? "";
   if (!authorization.toLowerCase().startsWith("bearer ")) {
-    return unauthorizedMcp(request, "Missing Bearer token");
+    return unauthorizedMcp(request, "Missing Bearer token", profile.resourcePath);
   }
   try {
     await verifySignedToken(env, authorization.slice(7).trim(), "access");
@@ -808,6 +897,7 @@ async function proxyMcp(request: Request, env: Env): Promise<Response> {
     return unauthorizedMcp(
       request,
       error instanceof Error ? error.message : "Invalid Bearer token",
+      profile.resourcePath,
     );
   }
   if (!env.GITHUB_PAT) {
@@ -819,8 +909,18 @@ async function proxyMcp(request: Request, env: Env): Promise<Response> {
 
   const upstreamUrl = env.UPSTREAM_MCP_URL || DEFAULT_UPSTREAM_MCP_URL;
   const upstreamHeaders = new Headers({ authorization: `Bearer ${env.GITHUB_PAT}` });
-  const configuredTools = env.UPSTREAM_TOOLS?.trim();
+  const effectiveToolsets = profile.toolsets ?? env.UPSTREAM_TOOLSETS?.trim();
+  if (effectiveToolsets) {
+    upstreamHeaders.set("x-mcp-toolsets", effectiveToolsets);
+  }
+  const configuredTools = profile.overrideTools ? undefined : env.UPSTREAM_TOOLS?.trim();
   if (configuredTools) upstreamHeaders.set("x-mcp-tools", configuredTools);
+  if (profile.readonly || isTruthyFlag(env.UPSTREAM_READONLY)) {
+    upstreamHeaders.set("x-mcp-readonly", "true");
+  }
+  if (profile.insiders || isTruthyFlag(env.UPSTREAM_INSIDERS)) {
+    upstreamHeaders.set("x-mcp-insiders", "true");
+  }
   for (const name of FORWARDED_REQUEST_HEADERS) {
     const value = request.headers.get(name);
     if (value) upstreamHeaders.set(name, value);
@@ -873,18 +973,29 @@ export default {
           status:
             env.GITHUB_PAT && env.ADMIN_PIN && env.SIGNING_SECRET ? "ok" : "error",
           service: "gemini-github-mcp-proxy",
+          profiles: ["/mcp", "/mcp/all", "/mcp/readonly"],
+          ...(env.UPSTREAM_TOOLSETS?.trim()
+            ? { toolsets: env.UPSTREAM_TOOLSETS.trim() }
+            : {}),
         });
       }
-      if (
-        url.pathname === "/.well-known/oauth-protected-resource" ||
-        url.pathname === "/.well-known/oauth-protected-resource/mcp"
-      ) {
-        return withCors(protectedResourceResponse(request));
+      if (url.pathname === "/.well-known/oauth-protected-resource") {
+        return withCors(protectedResourceResponse(request, "/mcp"));
+      }
+      if (url.pathname.startsWith("/.well-known/oauth-protected-resource/")) {
+        const suffix = url.pathname.slice("/.well-known/oauth-protected-resource".length);
+        const profile = parseMcpProfile(suffix);
+        if (profile) {
+          return withCors(protectedResourceResponse(request, profile.resourcePath));
+        }
       }
       if (
         url.pathname === "/.well-known/oauth-authorization-server" ||
-        url.pathname === "/.well-known/oauth-authorization-server/mcp" ||
-        url.pathname === "/.well-known/openid-configuration"
+        url.pathname === "/.well-known/openid-configuration" ||
+        (url.pathname.startsWith("/.well-known/oauth-authorization-server/") &&
+          parseMcpProfile(
+            url.pathname.slice("/.well-known/oauth-authorization-server".length),
+          ))
       ) {
         return withCors(metadataResponse(request));
       }
@@ -897,8 +1008,9 @@ export default {
       if (url.pathname === "/token" && request.method === "POST") {
         return withCors(await tokenRequest(request, env));
       }
-      if (url.pathname === "/mcp" || url.pathname === "/mcp/") {
-        return withCors(await proxyMcp(request, env));
+      const mcpProfile = parseMcpProfile(url.pathname);
+      if (mcpProfile) {
+        return withCors(await proxyMcp(request, env, mcpProfile));
       }
       return json({ error: "not_found" }, { status: 404 });
     } catch (error) {

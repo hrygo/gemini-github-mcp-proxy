@@ -8,12 +8,14 @@ import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import {
   CONNECTOR_NAME,
+  DEFAULT_TOOLSETS,
   configPath,
   extractJsonObject,
   findWorkersDevUrl,
   isSubdomainSetupError,
   normalizeBaseUrl,
   normalizeToolSelection,
+  normalizeToolsetSelection,
   parseSetupOptions,
   readConfig,
   sanitizeGitHubPat,
@@ -36,12 +38,25 @@ function printHelp() {
 Gemini GitHub MCP Proxy 一键部署
 
 用法：
-  gemini-github-mcp setup                          首次部署，默认开放全部 GitHub MCP 工具
-  gemini-github-mcp setup --tools all              恢复开放全部工具（保留现有 PIN 与授权）
+  gemini-github-mcp setup                          首次部署（默认启用 toolsets: ${DEFAULT_TOOLSETS}）
+  gemini-github-mcp setup --toolsets all           启用全部上游 GitHub MCP toolsets（保留现有 PIN 与授权）
+  gemini-github-mcp setup --toolsets default,actions,projects,labels
+                                                    自定义上游 toolsets（保留现有 PIN 与授权）
+  gemini-github-mcp setup --tools all              恢复不按单工具名过滤（保留现有 PIN 与授权）
   gemini-github-mcp setup --tools get_file_contents,delete_file
                                                     只暴露指定工具（保留现有 PIN 与授权）
+  gemini-github-mcp setup --readonly / --no-readonly
+                                                    开启或关闭默认只读模式（保留现有 PIN 与授权）
+  gemini-github-mcp setup --insiders / --no-insiders
+                                                    开启或关闭上游 Insiders 工具（保留现有 PIN 与授权）
   gemini-github-mcp setup --pin-only               仅轮换授权 PIN（保留 PAT、签名密钥与现有连接）
   gemini-github-mcp setup --rotate                 轮换全部 Secret 并重新部署
+
+多路径 Profile（单 Worker 自动提供，无需重复部署）：
+  /mcp            默认配置（由上述参数控制）
+  /mcp/all        强制全量上游工具集（X-MCP-Toolsets: all）
+  /mcp/readonly   强制只读模式（X-MCP-Readonly: true）
+  /mcp/x/<name>   单个指定 toolset（如 /mcp/x/actions、/mcp/x/actions/readonly）
 
 安装方式：
   npm install --global --allow-scripts=esbuild,fsevents,workerd https://github.com/hrygo/gemini-github-mcp-proxy/releases/latest/download/gemini-github-mcp-proxy.tgz
@@ -57,8 +72,9 @@ GitHub PAT 的仓库范围和权限由使用者决定。常见开发起点：
   Contents: Read and write
   Issues: Read and write
   Pull requests: Read and write
+  Actions: Read and write（需要查看/重跑 CI 时）
 
-需要 Actions、Workflows、Secrets、Administration 或其他能力时，
+需要 Workflows、Secrets、Administration 或其他能力时，
 按实际要使用的 GitHub MCP 工具添加对应 PAT 权限。
 `);
 }
@@ -308,11 +324,20 @@ async function promptAndValidatePat() {
   throw new Error("GitHub PAT 验证失败。");
 }
 
-async function deployWorker(account, upstreamTools) {
+async function deployWorker(account, upstreamConfig) {
   console.log("正在部署 Worker...");
   const deployArgs = ["deploy"];
-  if (upstreamTools) {
-    deployArgs.push("--var", `UPSTREAM_TOOLS:${upstreamTools}`);
+  if (upstreamConfig.toolsets) {
+    deployArgs.push("--var", `UPSTREAM_TOOLSETS:${upstreamConfig.toolsets}`);
+  }
+  if (upstreamConfig.tools) {
+    deployArgs.push("--var", `UPSTREAM_TOOLS:${upstreamConfig.tools}`);
+  }
+  if (upstreamConfig.readonly) {
+    deployArgs.push("--var", "UPSTREAM_READONLY:true");
+  }
+  if (upstreamConfig.insiders) {
+    deployArgs.push("--var", "UPSTREAM_INSIDERS:true");
   }
   let deployment;
   try {
@@ -424,27 +449,58 @@ MCP URL：${verification.mcpUrl}
   const upstreamTools = normalizeToolSelection(
     typeof requestedTools === "string" ? requestedTools : undefined,
   );
+  const requestedToolsets =
+    options.toolsets ??
+    process.env.UPSTREAM_TOOLSETS ??
+    previousConfig?.upstreamToolsets ??
+    DEFAULT_TOOLSETS;
+  const upstreamToolsets = normalizeToolsetSelection(
+    typeof requestedToolsets === "string" ? requestedToolsets : undefined,
+  );
+  const upstreamReadonly =
+    options.readonly ?? Boolean(previousConfig?.upstreamReadonly);
+  const upstreamInsiders =
+    options.insiders ?? Boolean(previousConfig?.upstreamInsiders);
+  const upstreamConfig = {
+    toolsets: upstreamToolsets,
+    tools: upstreamTools,
+    readonly: upstreamReadonly,
+    insiders: upstreamInsiders,
+  };
+  const hasConfigOnlyUpdate =
+    options.tools !== undefined ||
+    options.toolsets !== undefined ||
+    options.readonly !== undefined ||
+    options.insiders !== undefined;
 
   const secrets = await existingSecrets();
-  if (secrets.length > 0 && !rotate && options.tools !== undefined) {
+  if (secrets.length > 0 && !rotate && hasConfigOnlyUpdate) {
     console.log(
-      "\n检测到现有部署，正在仅更新工具范围（保留现有 PAT、授权 PIN 与 Gemini 连接）...",
+      "\n检测到现有部署，正在仅更新上游工具配置（保留现有 PAT、授权 PIN 与 Gemini 连接）...",
     );
-    const workerUrl = await deployWorker(account, upstreamTools);
+    const workerUrl = await deployWorker(account, upstreamConfig);
     console.log("正在验收 OAuth、DCR 与鉴权端点...");
     const verification = await verifyWithRetry(workerUrl);
     await writeConfig({
       workerUrl,
       mcpUrl: verification.mcpUrl,
       workerName: packageJson.name,
+      upstreamToolsets: upstreamToolsets ?? DEFAULT_TOOLSETS,
       upstreamTools: upstreamTools ?? "all",
+      upstreamReadonly,
+      upstreamInsiders,
       configuredAt: new Date().toISOString(),
     });
     console.log(`
-工具范围已更新（无需在 Gemini 重新授权）
+工具配置已更新（无需在 Gemini 重新授权）
 
-MCP URL：${verification.mcpUrl}
-GitHub MCP 工具范围：${upstreamTools ?? "全部（默认透传）"}
+MCP URL（默认）：${verification.mcpUrl}
+MCP URL（全量）：${workerUrl}/mcp/all
+MCP URL（只读）：${workerUrl}/mcp/readonly
+Toolsets 范围：${upstreamToolsets ?? DEFAULT_TOOLSETS}
+单工具过滤：${upstreamTools ?? "无（按 toolsets 透传）"}
+默认只读：${upstreamReadonly ? "是" : "否"}
+Insiders 模式：${upstreamInsiders ? "是" : "否"}
 
 仅轮换授权 PIN（不中断现有连接）：
   gemini-github-mcp setup --pin-only
@@ -457,7 +513,7 @@ GitHub MCP 工具范围：${upstreamTools ?? "全部（默认透传）"}
 
   if (secrets.length > 0 && !rotate) {
     const proceed = await confirm(
-      "检测到现有 Secrets。继续会轮换 PAT、授权 PIN 与签名密钥，使当前 Connector 失效。如仅需调整工具集，请取消并改用 setup --tools ...；如仅需更换 PIN，请取消并改用 setup --pin-only。继续？[y/N] ",
+      "检测到现有 Secrets。继续会轮换 PAT、授权 PIN 与签名密钥，使当前 Connector 失效。如仅需调整工具集，请取消并改用 setup --toolsets ... 或 --tools ...；如仅需更换 PIN，请取消并改用 setup --pin-only。继续？[y/N] ",
     );
     if (!proceed) {
       console.log("已取消，没有修改云端配置。");
@@ -468,7 +524,7 @@ GitHub MCP 工具范围：${upstreamTools ?? "全部（默认透传）"}
   const pat = await promptAndValidatePat();
   const adminPin = generatePin();
   const signingSecret = randomBytes(48).toString("hex");
-  const workerUrl = await deployWorker(account, upstreamTools);
+  const workerUrl = await deployWorker(account, upstreamConfig);
 
   console.log("正在一次上传 Cloudflare Secrets...");
   await runWrangler(["secret", "bulk"], {
@@ -485,7 +541,10 @@ GitHub MCP 工具范围：${upstreamTools ?? "全部（默认透传）"}
     workerUrl,
     mcpUrl: verification.mcpUrl,
     workerName: packageJson.name,
+    upstreamToolsets: upstreamToolsets ?? DEFAULT_TOOLSETS,
     upstreamTools: upstreamTools ?? "all",
+    upstreamReadonly,
+    upstreamInsiders,
     configuredAt: new Date().toISOString(),
   });
 
@@ -493,9 +552,12 @@ GitHub MCP 工具范围：${upstreamTools ?? "全部（默认透传）"}
 部署成功
 
 Connector 名称：${CONNECTOR_NAME}
-MCP URL：${verification.mcpUrl}
+MCP URL（默认）：${verification.mcpUrl}
+MCP URL（全量）：${workerUrl}/mcp/all
+MCP URL（只读）：${workerUrl}/mcp/readonly
 授权 PIN：${adminPin}
-GitHub MCP 工具范围：${upstreamTools ?? "全部（默认透传）"}
+Toolsets 范围：${upstreamToolsets ?? DEFAULT_TOOLSETS}
+单工具过滤：${upstreamTools ?? "无（按 toolsets 透传）"}
 
 授权 PIN 只在这里显示一次。请立即复制；遗失后运行：
   gemini-github-mcp setup --pin-only
