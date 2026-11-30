@@ -1,59 +1,73 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   formatOutput,
   handleRpcMessage,
-  isBlockedWriteGhArgs,
-  isReadOnlyGhArgs,
+  isTrustedRedirectUrl,
+  parseGhHostsYamlToken,
+  parseGitCredentialPassword,
+  SERVER_INFO,
   stripAnsi,
+  validateGitHubApiArgs,
   validateGitRemoteArgs,
 } from "../scripts/gh-local-mcp.mjs";
 
+const pkg = JSON.parse(
+  readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+);
+
 describe("gh-local-mcp", () => {
-  it("allows read-only gh subcommands and GET/query api calls", () => {
-    expect(isReadOnlyGhArgs(["status"])).toBe(true);
-    expect(isReadOnlyGhArgs(["pr", "checks", "42"])).toBe(true);
-    expect(isReadOnlyGhArgs(["run", "view", "12345", "--log-failed"])).toBe(true);
-    expect(isReadOnlyGhArgs(["release", "list"])).toBe(true);
-    expect(isReadOnlyGhArgs(["api", "/repos/owner/repo/actions/workflows"])).toBe(
-      true,
+  it("loads server version dynamically from package.json", () => {
+    expect(SERVER_INFO.name).toBe("gemini-github-local-mcp");
+    expect(SERVER_INFO.version).toBe(pkg.version);
+  });
+
+  it("validates github_api_read and github_api_write arguments", () => {
+    const readRest = validateGitHubApiArgs(
+      { path: "/repos/owner/repo/pulls", query: { state: "open" } },
+      "read",
     );
+    expect(readRest.ok).toBe(true);
+    expect(readRest.method).toBe("GET");
+    expect(readRest.url).toContain("/repos/owner/repo/pulls?state=open");
+
     expect(
-      isReadOnlyGhArgs([
-        "api",
-        "graphql",
-        "-f",
-        "query=query { viewer { login } }",
-      ]),
+      validateGitHubApiArgs(
+        { protocol: "graphql", graphql_query: "query { viewer { login } }" },
+        "read",
+      ).ok,
     ).toBe(true);
-  });
-
-  it("blocks mutating subcommands and mutating api calls in gh_read", () => {
-    expect(isReadOnlyGhArgs(["pr", "merge", "42"])).toBe(false);
-    expect(isReadOnlyGhArgs(["pr", "checkout", "42"])).toBe(false);
-    expect(isReadOnlyGhArgs(["release", "create", "v1.0.0"])).toBe(false);
-    expect(isReadOnlyGhArgs(["api", "-X", "POST", "/repos/o/r/issues"])).toBe(
-      false,
-    );
     expect(
-      isReadOnlyGhArgs(["api", "/repos/o/r/issues", "-f", "title=hello"]),
+      validateGitHubApiArgs(
+        {
+          protocol: "graphql",
+          graphql_query:
+            'mutation { addStar(input:{starrableId:"1"}) { clientMutationId } }',
+        },
+        "read",
+      ).ok,
     ).toBe(false);
     expect(
-      isReadOnlyGhArgs([
-        "api",
-        "graphql",
-        "-f",
-        "query=mutation { addStar(input:{starrableId:\"1\"}) { clientMutationId } }",
-      ]),
+      validateGitHubApiArgs(
+        { method: "POST", path: "/repos/owner/repo/pulls" },
+        "read",
+      ).ok,
     ).toBe(false);
-    expect(isReadOnlyGhArgs(["auth", "token"])).toBe(false);
-  });
-
-  it("blocks credential commands in gh_write while allowing normal write commands", () => {
-    expect(isBlockedWriteGhArgs(["auth", "token"])).toBe(true);
-    expect(isBlockedWriteGhArgs(["auth", "login"])).toBe(true);
-    expect(isBlockedWriteGhArgs(["auth", "logout"])).toBe(true);
-    expect(isBlockedWriteGhArgs(["pr", "checkout", "42"])).toBe(false);
-    expect(isBlockedWriteGhArgs(["release", "create", "v1.4.0"])).toBe(false);
+    expect(
+      validateGitHubApiArgs(
+        { method: "POST", path: "/repos/owner/repo/pulls", body: { title: "Demo" } },
+        "write",
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateGitHubApiArgs(
+        { method: "GET", path: "/repos/owner/repo/pulls" },
+        "write",
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateGitHubApiArgs({ path: "/repos/owner/repo with space" }, "read").ok,
+    ).toBe(false);
   });
 
   it("validates git_remote actions and protects main/master from force push or deletion", () => {
@@ -95,6 +109,14 @@ describe("gh-local-mcp", () => {
     expect(
       validateGitRemoteArgs("push", ["--delete", "origin", "main"]).ok,
     ).toBe(false);
+    expect(validateGitRemoteArgs("push", ["origin", ":main"]).ok).toBe(false);
+    expect(
+      validateGitRemoteArgs("push", ["origin", ":refs/heads/main"]).ok,
+    ).toBe(false);
+    expect(validateGitRemoteArgs("push", ["origin", "+:master"]).ok).toBe(false);
+    expect(
+      validateGitRemoteArgs("push", ["origin", ":feat/temp-branch"]).ok,
+    ).toBe(true);
     expect(validateGitRemoteArgs("push", ["--mirror", "origin"]).ok).toBe(false);
     expect(
       validateGitRemoteArgs("fetch", ["--upload-pack=evil", "origin"]).ok,
@@ -121,65 +143,84 @@ describe("gh-local-mcp", () => {
       method: "initialize",
       params: {},
     });
-    expect(init?.result?.serverInfo?.name).toBe("gemini-github-local-mcp");
+    expect(init?.result?.serverInfo).toEqual({
+      name: "gemini-github-local-mcp",
+      version: pkg.version,
+    });
 
     const list = await handleRpcMessage({
       jsonrpc: "2.0",
       id: 2,
       method: "tools/list",
     });
-    const names = list?.result?.tools?.map((t) => t.name);
-    expect(names).toEqual(["gh_read", "gh_write", "git_remote", "github_api"]);
+    const tools = list?.result?.tools ?? [];
+    expect(tools.map((t) => t.name)).toEqual([
+      "git_remote",
+      "github_api_read",
+      "github_api_write",
+    ]);
+    expect(tools[1].annotations?.readOnlyHint).toBe(true);
+    expect(tools[1].annotations?.destructiveHint).toBe(false);
+    expect(tools[2].annotations?.destructiveHint).toBe(true);
 
-    const blockedRead = await handleRpcMessage({
+    const blockedColonDelete = await handleRpcMessage({
       jsonrpc: "2.0",
       id: 3,
-      method: "tools/call",
-      params: { name: "gh_read", arguments: { args: ["pr", "merge", "1"] } },
-    });
-    expect(blockedRead?.result?.isError).toBe(true);
-    expect(blockedRead?.result?.content?.[0]?.text).toContain("Blocked by gh_read");
-
-    const blockedWrite = await handleRpcMessage({
-      jsonrpc: "2.0",
-      id: 4,
-      method: "tools/call",
-      params: { name: "gh_write", arguments: { args: ["auth", "token"] } },
-    });
-    expect(blockedWrite?.result?.isError).toBe(true);
-    expect(blockedWrite?.result?.content?.[0]?.text).toContain("Blocked command");
-
-    const blockedForcePush = await handleRpcMessage({
-      jsonrpc: "2.0",
-      id: 5,
       method: "tools/call",
       params: {
         name: "git_remote",
         arguments: {
           action: "push",
-          args: ["--force", "origin", "main"],
+          args: ["origin", ":main"],
           cwd: "/tmp",
         },
       },
     });
-    expect(blockedForcePush?.result?.isError).toBe(true);
-    expect(blockedForcePush?.result?.content?.[0]?.text).toContain(
-      "Blocked force push to protected branch",
+    expect(blockedColonDelete?.result?.isError).toBe(true);
+    expect(blockedColonDelete?.result?.content?.[0]?.text).toContain(
+      "Blocked deleting protected branch",
+    );
+
+    const blockedMutation = await handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "github_api_read",
+        arguments: {
+          protocol: "graphql",
+          graphql_query:
+            'mutation { closeIssue(input:{issueId:"1"}) { clientMutationId } }',
+        },
+      },
+    });
+    expect(blockedMutation?.result?.isError).toBe(true);
+    expect(blockedMutation?.result?.content?.[0]?.text).toContain(
+      "Blocked GraphQL mutation",
     );
 
     const blockedPath = await handleRpcMessage({
       jsonrpc: "2.0",
-      id: 6,
+      id: 5,
       method: "tools/call",
       params: {
-        name: "github_api",
+        name: "github_api_write",
         arguments: {
-          method: "GET",
+          method: "POST",
           path: "https://other.invalid/test",
         },
       },
     });
     expect(blockedPath?.result?.isError).toBe(true);
     expect(blockedPath?.result?.content?.[0]?.text).toContain("Invalid REST path");
+
+    const unknownTool = await handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: { name: "legacy_tool", arguments: {} },
+    });
+    expect(unknownTool?.result?.isError).toBe(true);
+    expect(unknownTool?.result?.content?.[0]?.text).toContain("Unknown tool");
   });
 });

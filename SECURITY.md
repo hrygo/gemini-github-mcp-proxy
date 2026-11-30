@@ -61,10 +61,10 @@ PAT 是真实凭据。不要提交到仓库、粘贴到聊天、写进命令参�
 
 `scripts/gh-local-mcp.mjs` 仅在用户主动配置为本地桌面端 stdio MCP 时运行，不在 Cloudflare Worker 中执行：
 
-- 使用 `execFile` 直接传参数组调用本机 `gh`，不经过 shell 拼接，避免命令注入。
-- `gh_read` 实行严格只读子命令白名单，禁止写操作、非 GET REST API 请求及 GraphQL `mutation`。
-- `gh_write` 显式禁止 `gh auth login / logout / token / refresh`，防止通过 MCP 导出或篡改本机凭据。
-- 所有调用强制注入 `GH_PROMPT_DISABLED=1` 与输出长度截断，避免交互卡死或上下文溢出。
+- `git_remote` 仅允许 `fetch` / `pull`（默认 `--ff-only`）/ `push`，通过 `execFile` 传参数组调用本机 `git` 避免 shell 注入；拦截 `-c` / `--upload-pack` / `--receive-pack` / `--exec` / `--mirror` 等危险参数，并严格禁止强推或删除 `main`/`master`（包含 `--delete`、`-d` 与 `:main` / `:refs/heads/main` 冒号删分支写法）。
+- `github_api_read` 与 `github_api_write` 使用 Node.js 22+ 内置 `fetch` 直连 `https://api.github.com`，严格校验相对路径与目标源站，仅在下载日志等 3xx 重定向时允许单跳受信域（`api.github.com`、`*.githubusercontent.com`、`*.blob.core.windows.net`）且不转发 `Authorization` 头。
+- `github_api_read` 标记为只读（`readOnlyHint: true`），强制限制 REST 仅 `GET` 且拦截 GraphQL `mutation`/`subscription`；写操作统一收口至 `github_api_write`（`destructiveHint: true`）。
+- 凭据按 `GH_TOKEN`/`GITHUB_TOKEN` → `~/.config/gh/hosts.yml`（匹配当前激活 `user:`）→ macOS Keychain（`gh:github.com`）→ `git credential fill` 顺序在内存读取，不落盘也不返回给模型；所有输出强制去除 ANSI 控制符并按 `tail_lines`/`max_chars` 截断。
 
 ## 数据边界
 
@@ -80,7 +80,7 @@ Provider 配置保存在用户配置目录，只含 Worker URL、MCP URL、Worke
 
 ## OAuth 与令牌
 
-- 动态客户端注册返回 `mcp-client-v2-*` 的 `client_id` 和由 `SIGNING_SECRET` HMAC 派生的 `client_secret`，默认 `token_endpoint_auth_method: client_secret_post`；v2 客户端携带密钥时会校验，旧 `mcp-client-*` 继续按公共客户端兼容。
+- 动态客户端注册返回 `mcp-client-v2-*` 的 `client_id` 和由 `SIGNING_SECRET` HMAC 派生的 `client_secret`，默认 `token_endpoint_auth_method: client_secret_post`；v2 客户端在 `authorization_code` 与 `refresh_token` 换票时均强制校验 `client_secret`（缺失或错误均返回 `401 invalid_client`）。
 - 客户端密钥不落盘、不入库，由 `client_id` 与 `SIGNING_SECRET` 确定性派生；轮换 `SIGNING_SECRET` 会同时使旧客户端密钥失效。
 - 注册回调必须匹配受信 Gemini 回调 origin 与路径前缀。
 - 授权请求必须使用 `S256` PKCE。

@@ -217,6 +217,37 @@ describe("Gemini GitHub MCP proxy", () => {
       }),
     });
     expect(basic.status).toBe(200);
+    const basicTokens = (await basic.json()) as { refresh_token: string };
+
+    const missingSecretCode = await authorizeCode(clientId, verifier);
+    const missingAuthSecret = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: missingSecretCode,
+        code_verifier: verifier,
+        client_id: clientId,
+      }),
+    });
+    expect(missingAuthSecret.status).toBe(401);
+    expect(await missingAuthSecret.json()).toMatchObject({
+      error: "invalid_client",
+    });
+
+    const missingRefreshSecret = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        grant_type: "refresh_token",
+        refresh_token: basicTokens.refresh_token,
+        client_id: clientId,
+      }),
+    });
+    expect(missingRefreshSecret.status).toBe(401);
+    expect(await missingRefreshSecret.json()).toMatchObject({
+      error: "invalid_client",
+    });
   });
 
   it("rejects invalid PINs and redirect URIs", async () => {

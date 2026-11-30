@@ -235,18 +235,19 @@ gemini-github-mcp setup --tools get_file_contents,create_branch,create_or_update
 | `/mcp/readonly` | 强制 `X-MCP-Readonly: true` | 代码审查、问题排查（杜绝误写） |
 | `/mcp/x/<toolset>` | 仅开启单个上游 toolset（可追加 `/readonly`） | 极简上下文专项入口（如 `/mcp/x/actions/readonly`） |
 
-### 桌面端可选补位：零依赖本地 `gh` stdio MCP
+### 桌面端可选补位：零依赖本地 stdio MCP（`git_remote` + `github_api`）
 
-对于必须联动本机磁盘工作区（如 `gh pr checkout`）、下载超大 CI 失败日志或调用冷门 `gh api` 的长尾场景，本仓库内置了零外部依赖的本地 stdio MCP 服务（直接调用本机 `/opt/homebrew/bin/gh` 并复用 macOS Keychain 登录态，绕开沙箱隔离与频繁联网弹窗）：
+对于需要把本地 Git 分支推送到远端（绕开沙箱隔离的 Keychain/SSH 凭据）、在未挂载远端 `@GitHubDevMCP` 时建 PR/查 CI 日志，或规避 macOS Seatbelt 对 Go 版 `gh` 的 TLS 限制（`x509: OSStatus -26276`）的场景，本仓库内置了零外部依赖的 Node.js 22+ 本地 stdio MCP 服务：
 
 ```bash
-# 作为本地自定义 stdio MCP 启动（仅暴露 gh_read 与 gh_write 两个工具）
+# 作为本地自定义 stdio MCP 启动（暴露 git_remote、github_api_read、github_api_write 三个工具）
 gemini-github-mcp local-mcp
 # 或直接指定脚本：node <仓库路径>/scripts/gh-local-mcp.mjs
 ```
 
-* **`gh_read`**：只读白名单（支持 `run view --log-failed`、`pr checks/diff`、`release list`、`api` GET/GraphQL query 等），内置 ANSI 清洗、`tail_lines` 尾部截取与超长输出截断。
-* **`gh_write`**：写入与本地工作区操作（如 `pr checkout`、`release create`、`run rerun`），默认拦截 `auth login/logout/token` 等凭据命令。
+* **`git_remote`**：受控执行本机 `git fetch` / `pull` / `push`（复用宿主机 macOS Keychain / SSH 凭据），强制拦截强推或删除 `main`/`master`（含 `:main` 冒号删除写法与 `--mirror`）。
+* **`github_api_read`**：只读（`readOnlyHint: true`）纯 Node.js `fetch` 请求 GitHub REST `GET` 与 GraphQL `query`（进程内 OpenSSL TLS，不受 macOS `trustd` 沙箱拦截），支持 `tail_lines` 截取 CI 日志；自动按 `GH_TOKEN`/`GITHUB_TOKEN` → `~/.config/gh/hosts.yml`（支持多账号 `user:`）→ macOS Keychain → `git credential fill` 顺序读取凭据。
+* **`github_api_write`**：受控执行 GitHub REST 写操作（`POST`/`PUT`/`PATCH`/`DELETE`）与 GraphQL `mutation`（如创建 PR、合并、发布 Release、触发 workflow）。
 
 ## 推荐用法
 

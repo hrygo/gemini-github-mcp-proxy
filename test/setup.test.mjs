@@ -168,4 +168,18 @@ Deployed gemini-github-mcp-proxy triggers
     expect(() => parseVerifyOptions(["--url"])).toThrow("缺少参数值");
     expect(() => parseVerifyOptions(["--unknown"])).toThrow("未知参数");
   });
+
+  it("parses toolsets, readonly, and insiders setup flags", () => {
+    expect(
+      parseSetupOptions(["--toolsets", "default,actions", "--readonly", "--insiders"]),
+    ).toMatchObject({
+      toolsets: "default,actions",
+      readonly: true,
+      insiders: true,
+    });
+    expect(parseSetupOptions(["--no-readonly", "--no-insiders"])).toMatchObject({
+      readonly: false,
+      insiders: false,
+    });
+  });
 });

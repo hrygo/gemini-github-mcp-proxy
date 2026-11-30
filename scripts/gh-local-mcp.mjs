@@ -6,9 +6,23 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 
-const SERVER_INFO = {
+function loadPackageVersion() {
+  try {
+    const pkg = JSON.parse(
+      readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+    );
+    if (typeof pkg.version === "string" && pkg.version.trim()) {
+      return pkg.version.trim();
+    }
+  } catch {
+    // Fallback if package.json cannot be read
+  }
+  return "0.0.0";
+}
+
+export const SERVER_INFO = {
   name: "gemini-github-local-mcp",
-  version: "1.4.0",
+  version: loadPackageVersion(),
 };
 
 const PROTOCOL_VERSION = "2024-11-05";
@@ -17,50 +31,9 @@ const HARD_MAX_CHARS = 100_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const GITHUB_API_ORIGIN = "https://api.github.com";
 
-const READONLY_TOP_LEVEL = new Set(["status", "search"]);
-
-const READONLY_SUBCOMMANDS = new Map([
-  ["auth", new Set(["status"])],
-  ["cache", new Set(["list"])],
-  ["gist", new Set(["list", "view"])],
-  ["issue", new Set(["list", "view", "status"])],
-  ["label", new Set(["list"])],
-  ["org", new Set(["list"])],
-  ["pr", new Set(["list", "view", "status", "checks", "diff"])],
-  ["project", new Set(["list", "view", "field-list", "item-list"])],
-  ["release", new Set(["list", "view"])],
-  ["repo", new Set(["list", "view", "gitignore", "license"])],
-  ["ruleset", new Set(["list", "view", "check"])],
-  ["run", new Set(["list", "view"])],
-  ["secret", new Set(["list"])],
-  ["variable", new Set(["list", "get"])],
-  ["workflow", new Set(["list", "view"])],
-]);
-
-const BLOCKED_AUTH_SUBCOMMANDS = new Set([
-  "login",
-  "logout",
-  "token",
-  "refresh",
-]);
-
 const ALLOWED_GIT_REMOTE_ACTIONS = new Set(["fetch", "pull", "push"]);
 const PROTECTED_BRANCHES = new Set(["main", "master"]);
-const ALLOWED_HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
-
-export function resolveGhBinary(env = process.env) {
-  const candidates = [
-    env.GH_BIN,
-    "/opt/homebrew/bin/gh",
-    "/usr/local/bin/gh",
-    "/usr/bin/gh",
-  ].filter(Boolean);
-
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return "gh";
-}
+const ALLOWED_WRITE_HTTP_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
 export function resolveGitBinary(env = process.env) {
   const candidates = [
@@ -76,31 +49,137 @@ export function resolveGitBinary(env = process.env) {
   return "git";
 }
 
+function unquoteYamlValue(raw) {
+  return String(raw ?? "")
+    .trim()
+    .replace(/^['"]|['"]$/g, "");
+}
+
 export function parseGhHostsYamlToken(yamlText, targetHost = "github.com") {
   const lines = String(yamlText ?? "").split(/\r?\n/);
   let inTargetHost = false;
+  let hostIndent = 0;
+  let activeUser = null;
+  let directToken = null;
+  let inUsersBlock = false;
+  let usersIndent = -1;
+  let currentUser = null;
+  let currentUserIndent = -1;
+  const userTokens = new Map();
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
 
+    const indent = rawLine.length - rawLine.trimStart().length;
+
     // Top-level host entry (no leading whitespace)
-    if (!/^\s/.test(rawLine) && trimmed.endsWith(":")) {
-      const host = trimmed.slice(0, -1).replace(/^['"]|['"]$/g, "");
+    if (indent === 0 && trimmed.endsWith(":")) {
+      const host = unquoteYamlValue(trimmed.slice(0, -1));
       inTargetHost = host === targetHost;
+      hostIndent = 0;
+      inUsersBlock = false;
+      usersIndent = -1;
+      currentUser = null;
+      currentUserIndent = -1;
       continue;
     }
 
     if (!inTargetHost) continue;
 
-    const match = trimmed.match(/^oauth_token\s*:\s*(.+)$/);
-    if (match) {
-      const value = match[1].trim().replace(/^['"]|['"]$/g, "");
-      if (value) return value;
+    if (inUsersBlock && indent <= usersIndent) {
+      inUsersBlock = false;
+      currentUser = null;
+      currentUserIndent = -1;
+    }
+
+    if (!inUsersBlock) {
+      if (trimmed === "users:") {
+        inUsersBlock = true;
+        usersIndent = indent;
+        continue;
+      }
+      const userMatch = trimmed.match(/^user\s*:\s*(.+)$/);
+      if (userMatch && indent > hostIndent) {
+        activeUser = unquoteYamlValue(userMatch[1]) || null;
+        continue;
+      }
+      const tokenMatch = trimmed.match(/^oauth_token\s*:\s*(.+)$/);
+      if (tokenMatch && indent > hostIndent && !directToken) {
+        directToken = unquoteYamlValue(tokenMatch[1]) || null;
+      }
+      continue;
+    }
+
+    // Inside `users:` mapping
+    if (trimmed.endsWith(":") && (currentUserIndent === -1 || indent <= currentUserIndent)) {
+      currentUser = unquoteYamlValue(trimmed.slice(0, -1)) || null;
+      currentUserIndent = indent;
+      continue;
+    }
+
+    if (currentUser && indent > currentUserIndent) {
+      const tokenMatch = trimmed.match(/^oauth_token\s*:\s*(.+)$/);
+      if (tokenMatch) {
+        const value = unquoteYamlValue(tokenMatch[1]);
+        if (value) userTokens.set(currentUser, value);
+      }
     }
   }
 
+  if (activeUser && userTokens.has(activeUser)) {
+    return userTokens.get(activeUser);
+  }
+  if (directToken) {
+    return directToken;
+  }
+  if (userTokens.size > 0) {
+    return userTokens.values().next().value;
+  }
   return null;
+}
+
+export function parseGitCredentialPassword(output) {
+  for (const line of String(output ?? "").split(/\r?\n/)) {
+    if (line.startsWith("password=")) {
+      const value = line.slice("password=".length).trim();
+      if (value) return value;
+    }
+  }
+  return null;
+}
+
+function readMacOsKeychainGhToken() {
+  if (process.platform !== "darwin") return null;
+  try {
+    const token = execFileSync(
+      "/usr/bin/security",
+      ["find-generic-password", "-s", "gh:github.com", "-w"],
+      {
+        encoding: "utf8",
+        timeout: 3_000,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    ).trim();
+    return token || null;
+  } catch {
+    return null;
+  }
+}
+
+function readGitCredentialToken(env = process.env) {
+  try {
+    const stdout = execFileSync(resolveGitBinary(env), ["credential", "fill"], {
+      input: "protocol=https\nhost=github.com\n\n",
+      encoding: "utf8",
+      timeout: 5_000,
+      stdio: ["pipe", "pipe", "ignore"],
+      env: { ...env, GIT_TERMINAL_PROMPT: "0" },
+    });
+    return parseGitCredentialPassword(stdout);
+  } catch {
+    return null;
+  }
 }
 
 export function resolveGitHubToken(env = process.env) {
@@ -116,22 +195,14 @@ export function resolveGitHubToken(env = process.env) {
       const token = parseGhHostsYamlToken(content, "github.com");
       if (token) return token;
     } catch {
-      // Fall through to gh auth token fallback
+      // Fall through to Keychain / git credential fallback
     }
   }
 
-  try {
-    const token = execFileSync(resolveGhBinary(env), ["auth", "token"], {
-      encoding: "utf8",
-      timeout: 5_000,
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    if (token) return token;
-  } catch {
-    // No token available
-  }
+  const fromKeychain = readMacOsKeychainGhToken();
+  if (fromKeychain) return fromKeychain;
 
-  return null;
+  return readGitCredentialToken(env);
 }
 
 export function isTrustedRedirectUrl(location) {
@@ -149,7 +220,21 @@ export function isTrustedRedirectUrl(location) {
   }
 }
 
-export function validateGitHubApiArgs(argsObj = {}) {
+function isGraphqlWriteOperation(query) {
+  const cleaned = String(query ?? "")
+    .replace(/#[^\n]*/g, "")
+    .trim();
+  return /^(?:mutation|subscription)\b/i.test(cleaned);
+}
+
+export function validateGitHubApiArgs(argsObj = {}, mode = "read") {
+  if (mode !== "read" && mode !== "write") {
+    return {
+      ok: false,
+      reason: `Unsupported API mode: "${mode}".`,
+    };
+  }
+
   const protocol = String(argsObj?.protocol ?? "rest").toLowerCase();
   if (protocol !== "rest" && protocol !== "graphql") {
     return {
@@ -164,6 +249,13 @@ export function validateGitHubApiArgs(argsObj = {}) {
       return {
         ok: false,
         reason: "graphql_query is required when protocol is graphql.",
+      };
+    }
+    if (mode === "read" && isGraphqlWriteOperation(graphqlQuery)) {
+      return {
+        ok: false,
+        reason:
+          "Blocked GraphQL mutation/subscription in github_api_read. Use github_api_write instead.",
       };
     }
     const variables = argsObj?.variables;
@@ -190,11 +282,25 @@ export function validateGitHubApiArgs(argsObj = {}) {
     };
   }
 
-  const method = String(argsObj?.method ?? "GET").toUpperCase();
-  if (!ALLOWED_HTTP_METHODS.has(method)) {
+  const method =
+    mode === "read"
+      ? "GET"
+      : String(argsObj?.method ?? "POST").toUpperCase();
+
+  if (mode === "read" && argsObj?.method !== undefined) {
+    const requested = String(argsObj.method).toUpperCase();
+    if (requested !== "GET") {
+      return {
+        ok: false,
+        reason: `Blocked HTTP method "${requested}" in github_api_read. Use github_api_write for mutating calls.`,
+      };
+    }
+  }
+
+  if (mode === "write" && !ALLOWED_WRITE_HTTP_METHODS.has(method)) {
     return {
       ok: false,
-      reason: `Unsupported HTTP method: "${method}". Allowed: GET, POST, PUT, PATCH, DELETE.`,
+      reason: `Unsupported write HTTP method: "${method}". Allowed: POST, PUT, PATCH, DELETE.`,
     };
   }
 
@@ -242,8 +348,13 @@ export function validateGitHubApiArgs(argsObj = {}) {
     protocol: "rest",
     method,
     url: url.toString(),
-    body: argsObj?.body,
+    body: mode === "write" ? argsObj?.body : undefined,
   };
+}
+
+function isColonDeleteRefspec(token) {
+  const clean = String(token ?? "").replace(/^\+/, "");
+  return clean.startsWith(":") && clean.length > 1;
 }
 
 function isProtectedBranchRef(token) {
@@ -318,7 +429,12 @@ export function validateGitRemoteArgs(action, rawArgs = []) {
     }
 
     const refspecs = positionals.slice(1);
-    if (isDelete && refspecs.some((ref) => isProtectedBranchRef(ref))) {
+    if (
+      (isDelete && refspecs.some((ref) => isProtectedBranchRef(ref))) ||
+      refspecs.some(
+        (ref) => isColonDeleteRefspec(ref) && isProtectedBranchRef(ref),
+      )
+    ) {
       return {
         ok: false,
         reason: "Blocked deleting protected branch (main/master).",
@@ -361,93 +477,6 @@ export function validateGitRemoteArgs(action, rawArgs = []) {
   return { ok: true, gitArgs: ["fetch", ...rawArgs] };
 }
 
-function isGraphqlMutation(query) {
-  const cleaned = String(query ?? "")
-    .replace(/#[^\n]*/g, "")
-    .trim();
-  return /^mutation\b/i.test(cleaned);
-}
-
-export function isReadOnlyGhArgs(args) {
-  if (!Array.isArray(args) || args.length === 0) return false;
-  if (args.some((item) => typeof item !== "string" || item.length === 0)) {
-    return false;
-  }
-
-  const [cmd, sub] = args;
-  if (cmd.startsWith("-")) return false;
-
-  if (READONLY_TOP_LEVEL.has(cmd)) return true;
-
-  if (cmd === "api") {
-    let explicitMethod = "GET";
-    let isGraphql = false;
-    let hasMutationField = false;
-
-    for (let i = 1; i < args.length; i += 1) {
-      const arg = args[i];
-      if (arg === "graphql" || arg === "/graphql") {
-        isGraphql = true;
-        continue;
-      }
-      if (arg === "-X" || arg === "--method") {
-        explicitMethod = String(args[i + 1] ?? "").toUpperCase();
-        i += 1;
-        continue;
-      }
-      if (arg.startsWith("--method=")) {
-        explicitMethod = arg.slice("--method=".length).toUpperCase();
-        continue;
-      }
-      if (arg.startsWith("-X") && arg.length > 2) {
-        explicitMethod = arg.slice(2).toUpperCase();
-        continue;
-      }
-      if (
-        arg === "-f" ||
-        arg === "-F" ||
-        arg === "--field" ||
-        arg === "--raw-field" ||
-        arg === "--input" ||
-        arg.startsWith("--field=") ||
-        arg.startsWith("--raw-field=") ||
-        arg.startsWith("--input=")
-      ) {
-        const value = arg.includes("=")
-          ? arg.slice(arg.indexOf("=") + 1)
-          : String(args[i + 1] ?? "");
-        if (!arg.includes("=")) i += 1;
-        if (isGraphql && value.startsWith("query=")) {
-          if (isGraphqlMutation(value.slice("query=".length))) {
-            return false;
-          }
-          continue;
-        }
-        hasMutationField = true;
-      }
-    }
-
-    if (isGraphql) {
-      return explicitMethod === "GET" || explicitMethod === "POST";
-    }
-    return explicitMethod === "GET" && !hasMutationField;
-  }
-
-  const allowedSubs = READONLY_SUBCOMMANDS.get(cmd);
-  return Boolean(sub && allowedSubs?.has(sub));
-}
-
-export function isBlockedWriteGhArgs(args) {
-  if (!Array.isArray(args) || args.length === 0) return true;
-  if (args.some((item) => typeof item !== "string" || item.length === 0)) {
-    return true;
-  }
-  if (args[0] === "auth" && BLOCKED_AUTH_SUBCOMMANDS.has(args[1])) {
-    return true;
-  }
-  return false;
-}
-
 export function stripAnsi(text) {
   return text.replace(
     // eslint-disable-next-line no-control-regex
@@ -456,7 +485,10 @@ export function stripAnsi(text) {
   );
 }
 
-export function formatOutput(text, { maxChars = DEFAULT_MAX_CHARS, tailLines } = {}) {
+export function formatOutput(
+  text,
+  { maxChars = DEFAULT_MAX_CHARS, tailLines } = {},
+) {
   let cleaned = stripAnsi(text ?? "");
   if (Number.isInteger(tailLines) && tailLines > 0) {
     const lines = cleaned.split(/\r?\n/);
@@ -479,84 +511,9 @@ export function formatOutput(text, { maxChars = DEFAULT_MAX_CHARS, tailLines } =
 
 const TOOLS = [
   {
-    name: "gh_read",
-    description:
-      "Execute a read-only GitHub CLI (gh) command using the local host gh binary. Note: under macOS Seatbelt sandboxes where Go/trustd TLS is blocked (OSStatus -26276), prefer github_api instead.",
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-    },
-    inputSchema: {
-      type: "object",
-      required: ["args"],
-      properties: {
-        args: {
-          type: "array",
-          items: { type: "string" },
-          minItems: 1,
-          description:
-            'Arguments passed to gh without the leading "gh", e.g. ["run", "view", "12345", "--log-failed"].',
-        },
-        cwd: {
-          type: "string",
-          description:
-            "Optional local repository working directory so gh can infer owner/repo.",
-        },
-        tail_lines: {
-          type: "integer",
-          minimum: 10,
-          maximum: 1000,
-          description:
-            "Optional: keep only the last N lines of stdout (recommended for CI logs).",
-        },
-        max_chars: {
-          type: "integer",
-          minimum: 1000,
-          maximum: HARD_MAX_CHARS,
-          default: DEFAULT_MAX_CHARS,
-          description: "Maximum characters to return before truncating.",
-        },
-      },
-    },
-  },
-  {
-    name: "gh_write",
-    description:
-      "Execute a mutating or workspace-changing GitHub CLI (gh) command (e.g. pr checkout, release create/upload, run rerun). Auth token export/login/logout commands are blocked. Prefer github_api for API writes if macOS sandbox blocks Go TLS.",
-    annotations: {
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      required: ["args"],
-      properties: {
-        args: {
-          type: "array",
-          items: { type: "string" },
-          minItems: 1,
-          description:
-            'Arguments passed to gh without the leading "gh", e.g. ["pr", "checkout", "42"].',
-        },
-        cwd: {
-          type: "string",
-          description: "Optional local repository working directory.",
-        },
-        max_chars: {
-          type: "integer",
-          minimum: 1000,
-          maximum: HARD_MAX_CHARS,
-          default: DEFAULT_MAX_CHARS,
-        },
-      },
-    },
-  },
-  {
     name: "git_remote",
     description:
-      "Run a controlled host git remote sync command (fetch, pull, or push) using local macOS Keychain / SSH credentials so sandboxed agents can push local commits cleanly. Blocks force-pushing or deleting main/master.",
+      "Run a controlled host git remote sync command (fetch, pull, or push) using local macOS Keychain / SSH credentials so sandboxed agents can push local commits cleanly. Blocks force-pushing or deleting main/master (including colon refspecs like :main).",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -592,9 +549,61 @@ const TOOLS = [
     },
   },
   {
-    name: "github_api",
+    name: "github_api_read",
     description:
-      "Call GitHub REST or GraphQL API directly using Node.js built-in fetch (in-process TLS, immune to macOS Seatbelt trustd/OSStatus -26276 errors) with credentials from GH_TOKEN, GITHUB_TOKEN, or ~/.config/gh/hosts.yml. Use for creating PRs (POST /repos/{owner}/{repo}/pulls), fetching Actions job logs (GET /repos/{owner}/{repo}/actions/jobs/{job_id}/logs with tail_lines), creating releases, or GraphQL queries.",
+      "Perform read-only GitHub REST (GET) or GraphQL (query) requests using Node.js built-in fetch (in-process TLS, immune to macOS Seatbelt trustd/OSStatus -26276 errors). Reads credentials automatically from GH_TOKEN, GITHUB_TOKEN, ~/.config/gh/hosts.yml, macOS Keychain, or git credential fill. Ideal for Actions job logs (with tail_lines), PR status/checks, releases, and read-only GraphQL queries.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        protocol: {
+          type: "string",
+          enum: ["rest", "graphql"],
+          default: "rest",
+          description: 'API protocol: "rest" (default, GET only) or "graphql" (query only).',
+        },
+        path: {
+          type: "string",
+          description:
+            'GitHub REST API path starting with "/", e.g. "/repos/owner/repo/actions/jobs/123/logs".',
+        },
+        query: {
+          type: "object",
+          description: "Optional query string parameters for REST GET requests.",
+        },
+        graphql_query: {
+          type: "string",
+          description: "Read-only GraphQL query string (mutations are rejected).",
+        },
+        variables: {
+          type: "object",
+          description: "Optional GraphQL variables object.",
+        },
+        tail_lines: {
+          type: "integer",
+          minimum: 10,
+          maximum: 1000,
+          description:
+            "Optional: keep only the last N lines of text output (recommended for Actions job logs).",
+        },
+        max_chars: {
+          type: "integer",
+          minimum: 1000,
+          maximum: HARD_MAX_CHARS,
+          default: DEFAULT_MAX_CHARS,
+          description: "Maximum characters to return before truncating.",
+        },
+      },
+    },
+  },
+  {
+    name: "github_api_write",
+    description:
+      "Perform mutating GitHub REST (POST/PUT/PATCH/DELETE) or GraphQL (mutation) requests using Node.js built-in fetch (in-process TLS, immune to macOS Seatbelt trustd/OSStatus -26276 errors). Use for opening PRs (POST /repos/{owner}/{repo}/pulls), merging PRs, creating releases, dispatching workflows, or GraphQL mutations.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -611,14 +620,14 @@ const TOOLS = [
         },
         method: {
           type: "string",
-          enum: ["GET", "POST", "PUT", "PATCH", "DELETE"],
-          default: "GET",
-          description: "HTTP method for REST requests.",
+          enum: ["POST", "PUT", "PATCH", "DELETE"],
+          default: "POST",
+          description: "HTTP method for REST write requests.",
         },
         path: {
           type: "string",
           description:
-            'GitHub REST API path starting with "/", e.g. "/repos/owner/repo/pulls" or "/repos/owner/repo/actions/jobs/123/logs".',
+            'GitHub REST API path starting with "/", e.g. "/repos/owner/repo/pulls".',
         },
         query: {
           type: "object",
@@ -629,18 +638,11 @@ const TOOLS = [
         },
         graphql_query: {
           type: "string",
-          description: "GraphQL query or mutation string (when protocol=graphql).",
+          description: "GraphQL mutation string (when protocol=graphql).",
         },
         variables: {
           type: "object",
           description: "Optional GraphQL variables object.",
-        },
-        tail_lines: {
-          type: "integer",
-          minimum: 10,
-          maximum: 1000,
-          description:
-            "Optional: keep only the last N lines of text output (recommended for Actions job logs).",
         },
         max_chars: {
           type: "integer",
@@ -665,8 +667,6 @@ function runBinary(binary, args, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
         maxBuffer: 10 * 1024 * 1024,
         env: {
           ...process.env,
-          GH_PROMPT_DISABLED: "1",
-          GH_PAGER: "cat",
           GIT_TERMINAL_PROMPT: "0",
           NO_COLOR: "1",
           CLICOLOR: "0",
@@ -688,8 +688,8 @@ function runBinary(binary, args, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   });
 }
 
-async function runGitHubApi(argsObj = {}) {
-  const validation = validateGitHubApiArgs(argsObj);
+async function runGitHubApi(argsObj = {}, mode = "read") {
+  const validation = validateGitHubApiArgs(argsObj, mode);
   if (!validation.ok) {
     return {
       isError: true,
@@ -704,7 +704,7 @@ async function runGitHubApi(argsObj = {}) {
       content: [
         {
           type: "text",
-          text: "No GitHub token found. Set GH_TOKEN/GITHUB_TOKEN or authenticate via gh (~/.config/gh/hosts.yml).",
+          text: "No GitHub token found. Set GH_TOKEN/GITHUB_TOKEN, authenticate via gh (Keychain or ~/.config/gh/hosts.yml), or configure git credentials for github.com.",
         },
       ],
     };
@@ -799,18 +799,19 @@ async function runGitHubApi(argsObj = {}) {
 }
 
 export async function handleToolCall(name, argsObj = {}) {
-  const cwd =
-    typeof argsObj?.cwd === "string" && argsObj.cwd.trim()
-      ? argsObj.cwd.trim()
-      : undefined;
-  const maxChars = argsObj?.max_chars;
-  const tailLines = argsObj?.tail_lines;
+  if (name === "github_api_read") {
+    return runGitHubApi(argsObj, "read");
+  }
 
-  if (name === "github_api") {
-    return runGitHubApi(argsObj);
+  if (name === "github_api_write") {
+    return runGitHubApi(argsObj, "write");
   }
 
   if (name === "git_remote") {
+    const cwd =
+      typeof argsObj?.cwd === "string" && argsObj.cwd.trim()
+        ? argsObj.cwd.trim()
+        : undefined;
     if (!cwd) {
       return {
         isError: true,
@@ -835,6 +836,7 @@ export async function handleToolCall(name, argsObj = {}) {
     const result = await runBinary(resolveGitBinary(), validation.gitArgs, {
       cwd,
     });
+    const maxChars = argsObj?.max_chars;
     const combined = [
       result.stdout ? formatOutput(result.stdout, { maxChars }) : "",
       result.stderr
@@ -856,70 +858,9 @@ export async function handleToolCall(name, argsObj = {}) {
     };
   }
 
-  const args = argsObj?.args;
-  if (!Array.isArray(args) || args.length === 0) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: "Invalid arguments: args must be a non-empty string array.",
-        },
-      ],
-    };
-  }
-
-  if (name === "gh_read") {
-    if (!isReadOnlyGhArgs(args)) {
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: `Blocked by gh_read allowlist: "${args.join(" ")}". Use gh_write for mutating or workspace-changing commands.`,
-          },
-        ],
-      };
-    }
-  } else if (name === "gh_write") {
-    if (isBlockedWriteGhArgs(args)) {
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: `Blocked command: "${args.join(" ")}". Auth credential commands are not permitted via MCP.`,
-          },
-        ],
-      };
-    }
-  } else {
-    return {
-      isError: true,
-      content: [{ type: "text", text: `Unknown tool: ${name}` }],
-    };
-  }
-
-  const result = await runBinary(resolveGhBinary(), args, { cwd });
-  const combined = [
-    result.stdout ? formatOutput(result.stdout, { maxChars, tailLines }) : "",
-    result.stderr
-      ? `[stderr]\n${formatOutput(result.stderr, { maxChars: 8000 })}`
-      : "",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-
   return {
-    isError: !result.ok,
-    content: [
-      {
-        type: "text",
-        text:
-          combined ||
-          (result.ok ? "(no output)" : `gh exited with code ${result.code}`),
-      },
-    ],
+    isError: true,
+    content: [{ type: "text", text: `Unknown tool: ${name}` }],
   };
 }
 

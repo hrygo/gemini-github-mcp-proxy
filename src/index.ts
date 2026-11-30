@@ -748,13 +748,13 @@ async function tokenRequest(request: Request, env: Env): Promise<Response> {
       scope = claims.scope || scope;
       if (
         clientId.startsWith("mcp-client-v2-") &&
-        body.client_secret &&
-        !(await verifyClientSecret(env, clientId, body.client_secret))
+        (!body.client_secret ||
+          !(await verifyClientSecret(env, clientId, body.client_secret)))
       ) {
         return json(
           {
             error: "invalid_client",
-            error_description: "Invalid client secret",
+            error_description: "Invalid or missing client secret",
           },
           { status: 401, headers: noStore },
         );
@@ -807,13 +807,13 @@ async function tokenRequest(request: Request, env: Env): Promise<Response> {
       scope = claims.scope || scope;
       if (
         clientId.startsWith("mcp-client-v2-") &&
-        body.client_secret &&
-        !(await verifyClientSecret(env, clientId, body.client_secret))
+        (!body.client_secret ||
+          !(await verifyClientSecret(env, clientId, body.client_secret)))
       ) {
         return json(
           {
             error: "invalid_client",
-            error_description: "Invalid client secret",
+            error_description: "Invalid or missing client secret",
           },
           { status: 401, headers: noStore },
         );

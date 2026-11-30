@@ -217,17 +217,18 @@ A single Worker also exposes multiple profile paths sharing the same OAuth setup
 | `/mcp/readonly` | Forces `X-MCP-Readonly: true` | Code reviews and safe investigation |
 | `/mcp/x/<toolset>` | Enables a single upstream toolset (optional `/readonly` or `/insiders`) | Minimal-context dedicated connector (e.g. `/mcp/x/actions/readonly`) |
 
-### Optional desktop companion: zero-dependency local `gh` stdio MCP
+### Optional desktop companion: zero-dependency local stdio MCP (`git_remote` + `github_api`)
 
-For desktop workflows that must touch the local git working tree (`gh pr checkout`), stream large CI logs, or call uncommon `gh api` endpoints without shell-sandbox friction, this package includes a zero-dependency Node.js 22+ local stdio MCP server reusing your host `gh` binary and Keychain auth:
+For desktop workflows that need to push/pull local git branches with host Keychain/SSH credentials, inspect Actions logs, or call GitHub APIs when `@GitHubDevMCP` is not attached — without hitting macOS Seatbelt's Go `trustd` TLS block (`x509: OSStatus -26276`) — this package includes a zero-dependency Node.js 22+ local stdio MCP server:
 
 ```bash
 gemini-github-mcp local-mcp
 # Or directly: node <repo-path>/scripts/gh-local-mcp.mjs
 ```
 
-- **`gh_read`**: strict read-only allowlist (`run view --log-failed`, `pr checks/diff`, `release list`, read-only `api` GET/GraphQL query), with ANSI stripping, `tail_lines`, and truncation.
-- **`gh_write`**: mutating and workspace commands (`pr checkout`, `release create`, `run rerun`), blocking `auth login/logout/token`.
+- **`git_remote`**: runs controlled host `git fetch` / `pull` / `push` using local Keychain/SSH credentials, blocking force-pushing or deleting `main`/`master` (including colon refspecs like `:main` and `--mirror`).
+- **`github_api_read`**: read-only (`readOnlyHint: true`) pure-Node `fetch` for GitHub REST `GET` and GraphQL `query` (in-process OpenSSL TLS), with `tail_lines` log trimming and automatic token resolution (`GH_TOKEN`/`GITHUB_TOKEN` → multi-account `~/.config/gh/hosts.yml` → macOS Keychain → `git credential fill`).
+- **`github_api_write`**: mutating GitHub REST (`POST`/`PUT`/`PATCH`/`DELETE`) and GraphQL `mutation` calls (creating PRs, releases, workflow dispatch, etc.).
 
 ## Example workflow
 
@@ -276,7 +277,7 @@ gemini-github-mcp login
 | `gemini-github-mcp setup --tools ...` | Narrow exposed GitHub MCP tools without rotating Secrets or breaking Gemini auth |
 | `gemini-github-mcp setup --pin-only` | Rotate only the authorization PIN while preserving the PAT, signing secret, and existing connections |
 | `gemini-github-mcp setup --rotate` | Rotate PAT, PIN, and signing secret and redeploy |
-| `gemini-github-mcp local-mcp` | Start the zero-dependency local `gh` stdio MCP companion for desktop clients |
+| `gemini-github-mcp local-mcp` | Start the zero-dependency local stdio MCP companion (`git_remote`, `github_api_read`, `github_api_write`) |
 | `gemini-github-mcp client --redirect-uri ...` | Register a manual OAuth client when DCR fails |
 | `gemini-github-mcp login` | Log in or switch Cloudflare accounts using bundled Wrangler |
 | `gemini-github-mcp verify --url ...` | Verify a specific Worker URL |
