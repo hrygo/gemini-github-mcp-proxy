@@ -11,6 +11,7 @@ const scripts = {
   setup: "setup.mjs",
   verify: "verify.mjs",
   client: "client.mjs",
+  "local-mcp": "gh-local-mcp.mjs",
 };
 
 function help() {
@@ -18,13 +19,17 @@ function help() {
 Gemini GitHub MCP Proxy
 
 用法：
-  gemini-github-mcp setup                         一键部署（未登录 Cloudflare 时自动引导登录）
-  gemini-github-mcp setup --tools all             恢复开放全部 GitHub MCP 工具（不重置 PIN）
-  gemini-github-mcp setup --tools tool_a,tool_b   调整暴露给 Gemini 的工具集（不重置 PIN）
-  gemini-github-mcp setup --pin-only               仅轮换授权 PIN（保留 PAT、签名密钥与现有连接）
+  gemini-github-mcp setup                         一键部署（默认开启 default,actions,projects,labels）
+  gemini-github-mcp setup --toolsets all          启用全部上游 GitHub MCP toolsets（不重置 PIN）
+  gemini-github-mcp setup --toolsets default,actions
+                                                  自定义上游 toolsets（不重置 PIN）
+  gemini-github-mcp setup --tools tool_a,tool_b   按单工具名精细过滤（不重置 PIN）
+  gemini-github-mcp setup --readonly / --insiders 开启只读或 Insiders 上游能力（不重置 PIN）
+  gemini-github-mcp setup --pin-only              仅轮换授权 PIN（保留 PAT、签名密钥与现有连接）
   gemini-github-mcp setup --rotate                轮换 PAT、PIN 与签名密钥并重新部署
+  gemini-github-mcp local-mcp                     启动零依赖本机 gh stdio MCP（供桌面端补位）
   gemini-github-mcp login                         登录或切换 Cloudflare 账号（使用内置 Wrangler）
-  gemini-github-mcp verify                        验收当前部署
+  gemini-github-mcp verify                        验收当前部署（含多路径 Profile）
   gemini-github-mcp verify --url https://<worker>.workers.dev
   gemini-github-mcp client --redirect-uri <uri>   DCR 失败时注册手动 OAuth 客户端
   gemini-github-mcp status                        查看本机部署配置与线上健康状态
@@ -69,10 +74,17 @@ async function showStatus() {
 
   console.log("\nGemini GitHub MCP Proxy 当前状态\n");
   console.log(`  Connector 名称：${CONNECTOR_NAME}`);
-  console.log(`  MCP URL：${config.mcpUrl || `${config.workerUrl}/mcp`}`);
+  console.log(`  MCP URL（默认）：${config.mcpUrl || `${config.workerUrl}/mcp`}`);
+  console.log(`  MCP URL（全量）：${config.workerUrl}/mcp/all`);
+  console.log(`  MCP URL（只读）：${config.workerUrl}/mcp/readonly`);
   console.log(
-    `  工具范围：${config.upstreamTools === "all" || !config.upstreamTools ? "全部（默认透传）" : config.upstreamTools}`,
+    `  Toolsets 范围：${config.upstreamToolsets || "未显式指定（上游 default）"}`,
   );
+  console.log(
+    `  单工具过滤：${config.upstreamTools === "all" || !config.upstreamTools ? "无（按 toolsets 透传）" : config.upstreamTools}`,
+  );
+  console.log(`  默认只读：${config.upstreamReadonly ? "是" : "否"}`);
+  console.log(`  Insiders 模式：${config.upstreamInsiders ? "是" : "否"}`);
   if (config.configuredAt) {
     console.log(`  配置时间：${config.configuredAt}`);
   }

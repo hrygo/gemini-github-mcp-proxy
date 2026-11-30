@@ -9,6 +9,7 @@
   },
   "vars": {
     "UPSTREAM_MCP_URL": "https://api.githubcopilot.com/mcp/",
+    "UPSTREAM_TOOLSETS": "default,actions,projects,labels",
     "ALLOWED_REDIRECT_PREFIX": "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-"
   },
   "ratelimits": [

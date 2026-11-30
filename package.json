@@ -1,6 +1,6 @@
 {
   "name": "gemini-github-mcp-proxy",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "description": "Deploy a Cloudflare Worker that connects Gemini Web and Gemini App to GitHub Remote MCP.",
   "type": "module",
   "license": "MIT",
@@ -32,6 +32,7 @@
     "src/",
     "scripts/cli.mjs",
     "scripts/client.mjs",
+    "scripts/gh-local-mcp.mjs",
     "scripts/lib.mjs",
     "scripts/setup.mjs",
     "scripts/verify.mjs",
@@ -48,7 +49,8 @@
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "verify": "node scripts/verify.mjs",
-    "check": "npm test && npm run typecheck && node --check scripts/cli.mjs && node --check scripts/client.mjs && node --check scripts/lib.mjs && node --check scripts/setup.mjs && node --check scripts/verify.mjs && node --check scripts/pack.mjs",
+    "local-mcp": "node scripts/gh-local-mcp.mjs",
+    "check": "npm test && npm run typecheck && node --check scripts/cli.mjs && node --check scripts/client.mjs && node --check scripts/gh-local-mcp.mjs && node --check scripts/lib.mjs && node --check scripts/setup.mjs && node --check scripts/verify.mjs && node --check scripts/pack.mjs",
     "pack:release": "node scripts/pack.mjs",
     "pack:share": "npm run pack:release",
     "dev": "wrangler dev",

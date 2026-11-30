@@ -69,6 +69,34 @@ export async function verifyDeployment(baseUrl) {
     throw new Error("未认证 MCP 响应缺少 OAuth discovery challenge。");
   }
 
+  for (const profilePath of ["/mcp/all", "/mcp/readonly"]) {
+    const profileResource = await request(
+      `/.well-known/oauth-protected-resource${profilePath}`,
+    );
+    const profileResourceBody = await profileResource.json();
+    if (profileResourceBody.resource !== `${origin}${profilePath}`) {
+      throw new Error(
+        `Profile ${profilePath} 的 OAuth Protected Resource metadata 不正确。`,
+      );
+    }
+    const profileUnauthorized = await request(
+      profilePath,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      },
+      401,
+    );
+    if (
+      !profileUnauthorized.headers
+        .get("www-authenticate")
+        ?.includes(`oauth-protected-resource${profilePath}`)
+    ) {
+      throw new Error(`未认证 ${profilePath} 响应缺少对应 Profile 的 OAuth discovery challenge。`);
+    }
+  }
+
   const registrationResponse = await request(
     "/register",
     {
