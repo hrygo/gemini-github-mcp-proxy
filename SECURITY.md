@@ -61,9 +61,13 @@ PAT 是真实凭据。不要提交到仓库、粘贴到聊天、写进命令参�
 
 `scripts/gh-local-mcp.mjs` 仅在用户主动配置为本地桌面端 stdio MCP 时运行，不在 Cloudflare Worker 中执行：
 
-- `git_remote` 仅允许 `fetch` / `pull`（默认 `--ff-only`）/ `push`，通过 `execFile` 传参数组调用本机 `git` 避免 shell 注入；拦截 `-c` / `--upload-pack` / `--receive-pack` / `--exec` / `--mirror` 等危险参数，并严格禁止强推或删除 `main`/`master`（包含 `--delete`、`-d` 与 `:main` / `:refs/heads/main` 冒号删分支写法）。
-- `github_api_read` 与 `github_api_write` 使用 Node.js 22+ 内置 `fetch` 直连 `https://api.github.com`，严格校验相对路径与目标源站，仅在下载日志等 3xx 重定向时允许单跳受信域（`api.github.com`、`*.githubusercontent.com`、`*.blob.core.windows.net`）且不转发 `Authorization` 头。
-- `github_api_read` 标记为只读（`readOnlyHint: true`），强制限制 REST 仅 `GET` 且拦截 GraphQL `mutation`/`subscription`；写操作统一收口至 `github_api_write`（`destructiveHint: true`）。
+- Git 远程同步按风险拆分为三级工具，全部通过 `execFile` 传参数组调用本机 `git` 避免 shell 注入，并拦截 `-c` / `--upload-pack` / `--receive-pack` / `--exec` 等危险参数：
+  - `git_fetch`（`readOnlyHint: true`, `destructiveHint: false`）：纯只读拉取远程引用。
+  - `git_sync_safe`（`readOnlyHint: false`, `destructiveHint: false`）：纯增量同步——`pull` 强制 `--ff-only` 并拦截 `--rebase`/`--no-ff`；`push` 仅允许带显式非保护分支 refspec 的普通推送，硬性拦截 `--force`/`-f`/`--force-with-lease`/`--delete`/`-d`/`--mirror`/`--prune`/`--all`、`+ref`、`:ref` 以及直接推送 `main`/`master`。
+  - `git_remote_destructive`（`destructiveHint: true`）：承接 feature 分支 `--force-with-lease`、删除远程 feature 分支、rebase pull 等高影响操作（仍严格禁止强推或删除 `main`/`master` 及 `--mirror`），每次调用触发客户端确认。
+- `github_api_read`、`github_api_safe_write` 与 `github_api_write` 使用 Node.js 22+ 内置 `fetch` 直连 `https://api.github.com`，严格校验相对路径与目标源站，仅在下载日志等 3xx 重定向时允许单跳受信域（`api.github.com`、`*.githubusercontent.com`、`*.blob.core.windows.net`）且不转发 `Authorization` 头。
+- `github_api_read` 标记为只读（`readOnlyHint: true`, `destructiveHint: false`），强制限制 REST 仅 `GET` 且拦截 GraphQL `mutation`/`subscription`；`github_api_safe_write`（`destructiveHint: false`）放行低风险可逆协作白名单（`POST` 建 PR/Issue、发评论、提交 PR Review、新建或添加标签/Assignee/Reviewer/Reaction，以及 `PATCH` 更新 PR/Issue/评论）；合并 PR、发 Release、触发/取消 Workflow、所有 `DELETE` 与 GraphQL `mutation` 统一收口至 `github_api_write`（`destructiveHint: true`）。
+- 如需对所有非只读操作强制逐次确认，可设置环境变量 `GH_LOCAL_STRICT_CONFIRM=1`，将 `git_sync_safe` 与 `github_api_safe_write` 动态标记为 `destructiveHint: true`。
 - 凭据按 `GH_TOKEN`/`GITHUB_TOKEN` → `~/.config/gh/hosts.yml`（匹配当前激活 `user:`）→ macOS Keychain（`gh:github.com`）→ `git credential fill` 顺序在内存读取，不落盘也不返回给模型；所有输出强制去除 ANSI 控制符并按 `tail_lines`/`max_chars` 截断。
 
 ## 数据边界

@@ -237,19 +237,24 @@ gemini-github-mcp setup --tools get_file_contents,create_branch,create_or_update
 | `/mcp/readonly` | 强制 `X-MCP-Readonly: true` | 代码审查、问题排查（杜绝误写） |
 | `/mcp/x/<toolset>` | 仅开启单个上游 toolset（可追加 `/readonly`） | 极简上下文专项入口（如 `/mcp/x/actions/readonly`） |
 
-### 桌面端可选补位：零依赖本地 stdio MCP（`git_remote` + `github_api`）
+### 桌面端可选补位：零依赖本地 stdio MCP（风险分级 `git` + `github_api`）
 
-对于需要把本地 Git 分支推送到远端（绕开沙箱隔离的 Keychain/SSH 凭据）、在未挂载远端 `@GitHubDevMCP` 时建 PR/查 CI 日志，或规避 macOS Seatbelt 对 Go 版 `gh` 的 TLS 限制（`x509: OSStatus -26276`）的场景，本仓库内置了零外部依赖的 Node.js 22+ 本地 stdio MCP 服务：
+对于需要把本地 Git 分支推送到远端（绕开沙箱隔离的 Keychain/SSH 凭据）、在未挂载远端 `@GitHubDevMCP` 时建 PR/查 CI 日志，或规避 macOS Seatbelt 对 Go 版 `gh` 的 TLS 限制（`x509: OSStatus -26276`）的场景，本仓库内置了零外部依赖的 Node.js 22+ 本地 stdio MCP 服务，并按 MCP `destructiveHint` 语义做了风险分级，减少日常高频操作的重复确认弹窗：
 
 ```bash
-# 作为本地自定义 stdio MCP 启动（暴露 git_remote、github_api_read、github_api_write 三个工具）
+# 作为本地自定义 stdio MCP 启动
 gemini-github-mcp local-mcp
 # 或直接指定脚本：node <仓库路径>/scripts/gh-local-mcp.mjs
+# 如需对所有非只读操作强制逐次弹窗确认：
+GH_LOCAL_STRICT_CONFIRM=1 gemini-github-mcp local-mcp
 ```
 
-* **`git_remote`**：受控执行本机 `git fetch` / `pull` / `push`（复用宿主机 macOS Keychain / SSH 凭据），强制拦截强推或删除 `main`/`master`（含 `:main` 冒号删除写法与 `--mirror`）。
-* **`github_api_read`**：只读（`readOnlyHint: true`）纯 Node.js `fetch` 请求 GitHub REST `GET` 与 GraphQL `query`（进程内 OpenSSL TLS，不受 macOS `trustd` 沙箱拦截），支持 `tail_lines` 截取 CI 日志；自动按 `GH_TOKEN`/`GITHUB_TOKEN` → `~/.config/gh/hosts.yml`（支持多账号 `user:`）→ macOS Keychain → `git credential fill` 顺序读取凭据。
-* **`github_api_write`**：受控执行 GitHub REST 写操作（`POST`/`PUT`/`PATCH`/`DELETE`）与 GraphQL `mutation`（如创建 PR、合并、发布 Release、触发 workflow）。
+* **`git_fetch`**（只读，`destructiveHint: false`）：执行本机 `git fetch`，只更新远程跟踪引用，不弹窗。
+* **`git_sync_safe`**（纯增量，`destructiveHint: false`）：执行 `git pull --ff-only` 与面向非保护分支的普通 `git push`（复用宿主机 macOS Keychain / SSH 凭据）；服务端硬性拦截强推、删分支、rebase/merge pull 以及直推 `main`/`master`。
+* **`git_remote_destructive`**（高影响，`destructiveHint: true`）：承接 feature 分支 `--force-with-lease`、删除远程 feature 分支、rebase pull 等操作，每次触发确认，且仍绝对禁止强推或删除 `main`/`master` 与 `--mirror`。
+* **`github_api_read`**（只读，`destructiveHint: false`）：纯 Node.js `fetch` 请求 GitHub REST `GET` 与 GraphQL `query`（进程内 OpenSSL TLS，不受 macOS `trustd` 沙箱拦截），支持 `tail_lines` 截取 CI 日志；自动按 `GH_TOKEN`/`GITHUB_TOKEN` → `~/.config/gh/hosts.yml`（支持多账号 `user:`）→ macOS Keychain → `git credential fill` 顺序读取凭据。
+* **`github_api_safe_write`**（低风险可逆协作，`destructiveHint: false`）：放行白名单内的可逆 `POST`/`PATCH` 协作操作（创建或更新 PR/Issue、发表或编辑评论、提交 PR Review、管理标签/Assignee/Reviewer/Reaction）。
+* **`github_api_write`**（高影响，`destructiveHint: true`）：执行合并 PR、发 Release、触发 workflow、`PUT`/`PATCH`/`DELETE` 与 GraphQL `mutation`，每次触发确认。
 
 ## 推荐用法
 
@@ -308,7 +313,7 @@ gemini-github-mcp login
 | `gemini-github-mcp setup --tools ...` | 按单工具名收窄暴露范围（保留现有 PIN 与授权，无需重连） |
 | `gemini-github-mcp setup --pin-only` | 仅轮换授权 PIN，保留 PAT、签名密钥与现有连接 |
 | `gemini-github-mcp setup --rotate` | 轮换 PAT、PIN 与签名密钥，并重新部署 |
-| `gemini-github-mcp local-mcp` | 启动零依赖本地 stdio MCP（`git_remote`、`github_api_read`、`github_api_write`） |
+| `gemini-github-mcp local-mcp` | 启动零依赖本地 stdio MCP（`git_fetch`、`git_sync_safe`、`git_remote_destructive`、`github_api_read`/`safe_write`/`write`） |
 | `gemini-github-mcp client --redirect-uri ...` | DCR 失败时注册手动 OAuth 客户端 |
 | `gemini-github-mcp login` | 使用内置 Wrangler 登录或切换 Cloudflare 账号 |
 | `gemini-github-mcp verify --url ...` | 验收指定的 Worker 地址 |

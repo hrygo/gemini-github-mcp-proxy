@@ -1,15 +1,16 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
+  buildTools,
   formatOutput,
   handleRpcMessage,
-  isTrustedRedirectUrl,
-  parseGhHostsYamlToken,
-  parseGitCredentialPassword,
+  isStrictConfirm,
   SERVER_INFO,
   stripAnsi,
+  validateGitFetchArgs,
   validateGitHubApiArgs,
   validateGitRemoteArgs,
+  validateGitSyncSafeArgs,
 } from "../scripts/gh-local-mcp.mjs";
 
 const pkg = JSON.parse(
@@ -22,7 +23,15 @@ describe("gh-local-mcp", () => {
     expect(SERVER_INFO.version).toBe(pkg.version);
   });
 
-  it("validates github_api_read and github_api_write arguments", () => {
+  it("parses GH_LOCAL_STRICT_CONFIRM toggle", () => {
+    expect(isStrictConfirm({})).toBe(false);
+    expect(isStrictConfirm({ GH_LOCAL_STRICT_CONFIRM: "0" })).toBe(false);
+    expect(isStrictConfirm({ GH_LOCAL_STRICT_CONFIRM: "1" })).toBe(true);
+    expect(isStrictConfirm({ GH_LOCAL_STRICT_CONFIRM: "true" })).toBe(true);
+    expect(isStrictConfirm({ GH_LOCAL_STRICT_CONFIRM: "YES" })).toBe(true);
+  });
+
+  it("validates github_api_read, github_api_safe_write, and github_api_write arguments", () => {
     const readRest = validateGitHubApiArgs(
       { path: "/repos/owner/repo/pulls", query: { state: "open" } },
       "read",
@@ -53,9 +62,94 @@ describe("gh-local-mcp", () => {
         "read",
       ).ok,
     ).toBe(false);
+
+    // github_api_safe_write: low-risk reversible POST/PATCH collaboration allowlist
+    expect(
+      validateGitHubApiArgs(
+        { path: "/repos/owner/repo/pulls", body: { title: "Demo" } },
+        "safe_write",
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateGitHubApiArgs(
+        { path: "/repos/owner/repo/issues", body: { title: "Bug" } },
+        "safe_write",
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateGitHubApiArgs(
+        { path: "/repos/owner/repo/issues/42/comments", body: { body: "Hi" } },
+        "safe_write",
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateGitHubApiArgs(
+        { path: "/repos/owner/repo/pulls/7/requested_reviewers", body: { reviewers: ["alice"] } },
+        "safe_write",
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateGitHubApiArgs(
+        { method: "PATCH", path: "/repos/owner/repo/pulls/7", body: { title: "Updated PR" } },
+        "safe_write",
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateGitHubApiArgs(
+        { method: "PATCH", path: "/repos/owner/repo/issues/42", body: { labels: ["bug"] } },
+        "safe_write",
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateGitHubApiArgs(
+        { method: "PATCH", path: "/repos/owner/repo/issues/comments/99", body: { body: "Edited" } },
+        "safe_write",
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateGitHubApiArgs(
+        { path: "/repos/owner/repo/pulls/7/merge" },
+        "safe_write",
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateGitHubApiArgs(
+        { path: "/repos/owner/repo/releases", body: { tag_name: "v1.0.0" } },
+        "safe_write",
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateGitHubApiArgs(
+        { method: "PATCH", path: "/repos/owner/repo" },
+        "safe_write",
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateGitHubApiArgs(
+        { method: "DELETE", path: "/repos/owner/repo/pulls" },
+        "safe_write",
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateGitHubApiArgs(
+        {
+          protocol: "graphql",
+          graphql_query:
+            'mutation { addStar(input:{starrableId:"1"}) { clientMutationId } }',
+        },
+        "safe_write",
+      ).ok,
+    ).toBe(false);
+
     expect(
       validateGitHubApiArgs(
         { method: "POST", path: "/repos/owner/repo/pulls", body: { title: "Demo" } },
+        "write",
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateGitHubApiArgs(
+        { method: "PUT", path: "/repos/owner/repo/pulls/7/merge" },
         "write",
       ).ok,
     ).toBe(true);
@@ -68,6 +162,53 @@ describe("gh-local-mcp", () => {
     expect(
       validateGitHubApiArgs({ path: "/repos/owner/repo with space" }, "read").ok,
     ).toBe(false);
+  });
+
+  it("validates git_fetch and git_sync_safe as additive-only", () => {
+    expect(validateGitFetchArgs(["origin"])).toEqual({
+      ok: true,
+      gitArgs: ["fetch", "origin"],
+    });
+    expect(validateGitFetchArgs(["--upload-pack=bad", "origin"]).ok).toBe(false);
+    expect(validateGitFetchArgs(["-c", "user.name=test"]).ok).toBe(false);
+
+    expect(validateGitSyncSafeArgs("pull", ["origin", "main"])).toEqual({
+      ok: true,
+      gitArgs: ["pull", "--ff-only", "origin", "main"],
+    });
+    expect(validateGitSyncSafeArgs("pull", ["--rebase", "origin", "main"]).ok).toBe(false);
+    expect(validateGitSyncSafeArgs("pull", ["--no-ff", "origin", "main"]).ok).toBe(false);
+
+    expect(
+      validateGitSyncSafeArgs("push", [
+        "-u",
+        "github",
+        "docs/daily-report-template-and-wiring-design",
+      ]),
+    ).toEqual({
+      ok: true,
+      gitArgs: ["push", "-u", "github", "docs/daily-report-template-and-wiring-design"],
+    });
+    expect(
+      validateGitSyncSafeArgs("push", ["-o", "ci.skip", "origin", "feat/demo"]),
+    ).toEqual({
+      ok: true,
+      gitArgs: ["push", "-o", "ci.skip", "origin", "feat/demo"],
+    });
+
+    expect(validateGitSyncSafeArgs("fetch", ["origin"]).ok).toBe(false);
+    expect(validateGitSyncSafeArgs("push", []).ok).toBe(false);
+    expect(validateGitSyncSafeArgs("push", ["origin"]).ok).toBe(false);
+    expect(validateGitSyncSafeArgs("push", ["origin", "main"]).ok).toBe(false);
+    expect(validateGitSyncSafeArgs("push", ["origin", "master"]).ok).toBe(false);
+    expect(validateGitSyncSafeArgs("push", ["origin", "HEAD:refs/heads/main"]).ok).toBe(false);
+    expect(validateGitSyncSafeArgs("push", ["--force-with-lease", "origin", "feat/x"]).ok).toBe(false);
+    expect(validateGitSyncSafeArgs("push", ["--force", "origin", "feat/x"]).ok).toBe(false);
+    expect(validateGitSyncSafeArgs("push", ["origin", "+feat/x"]).ok).toBe(false);
+    expect(validateGitSyncSafeArgs("push", ["--delete", "origin", "feat/x"]).ok).toBe(false);
+    expect(validateGitSyncSafeArgs("push", ["origin", ":feat/x"]).ok).toBe(false);
+    expect(validateGitSyncSafeArgs("push", ["--mirror", "origin"]).ok).toBe(false);
+    expect(validateGitSyncSafeArgs("push", ["--all", "origin"]).ok).toBe(false);
   });
 
   it("validates git_remote actions and protects main/master from force push or deletion", () => {
@@ -148,27 +289,88 @@ describe("gh-local-mcp", () => {
       version: pkg.version,
     });
 
-    const list = await handleRpcMessage({
-      jsonrpc: "2.0",
-      id: 2,
-      method: "tools/list",
-    });
+    const list = await handleRpcMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/list",
+      },
+      {},
+    );
     const tools = list?.result?.tools ?? [];
     expect(tools.map((t) => t.name)).toEqual([
-      "git_remote",
+      "git_fetch",
+      "git_sync_safe",
+      "git_remote_destructive",
       "github_api_read",
+      "github_api_safe_write",
       "github_api_write",
     ]);
-    expect(tools[1].annotations?.readOnlyHint).toBe(true);
-    expect(tools[1].annotations?.destructiveHint).toBe(false);
-    expect(tools[2].annotations?.destructiveHint).toBe(true);
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t.annotations]));
+    expect(byName.git_fetch).toEqual({
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+    });
+    expect(byName.git_sync_safe.destructiveHint).toBe(false);
+    expect(byName.git_remote_destructive.destructiveHint).toBe(true);
+    expect(byName.github_api_read).toEqual({
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+    });
+    expect(byName.github_api_safe_write.destructiveHint).toBe(false);
+    expect(byName.github_api_write.destructiveHint).toBe(true);
+
+    const strictTools = buildTools({ GH_LOCAL_STRICT_CONFIRM: "1" });
+    const strictByName = Object.fromEntries(
+      strictTools.map((t) => [t.name, t.annotations]),
+    );
+    expect(strictByName.git_fetch.destructiveHint).toBe(false);
+    expect(strictByName.git_sync_safe.destructiveHint).toBe(true);
+    expect(strictByName.github_api_read.destructiveHint).toBe(false);
+    expect(strictByName.github_api_safe_write.destructiveHint).toBe(true);
+
+    const blockedMainPush = await handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 21,
+      method: "tools/call",
+      params: {
+        name: "git_sync_safe",
+        arguments: {
+          action: "push",
+          args: ["origin", "main"],
+          cwd: "/tmp",
+        },
+      },
+    });
+    expect(blockedMainPush?.result?.isError).toBe(true);
+    expect(blockedMainPush?.result?.content?.[0]?.text).toContain(
+      "Blocked pushing directly to protected branch",
+    );
+
+    const blockedMergeInSafeWrite = await handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 22,
+      method: "tools/call",
+      params: {
+        name: "github_api_safe_write",
+        arguments: {
+          path: "/repos/owner/repo/pulls/1/merge",
+        },
+      },
+    });
+    expect(blockedMergeInSafeWrite?.result?.isError).toBe(true);
+    expect(blockedMergeInSafeWrite?.result?.content?.[0]?.text).toContain(
+      "safe reversible collaboration allowlist",
+    );
 
     const blockedColonDelete = await handleRpcMessage({
       jsonrpc: "2.0",
       id: 3,
       method: "tools/call",
       params: {
-        name: "git_remote",
+        name: "git_remote_destructive",
         arguments: {
           action: "push",
           args: ["origin", ":main"],

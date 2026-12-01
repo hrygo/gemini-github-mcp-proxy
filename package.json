@@ -1,6 +1,6 @@
 {
   "name": "gemini-github-mcp-proxy",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "Deploy a Cloudflare Worker that connects Gemini Web and Gemini App to GitHub Remote MCP.",
   "type": "module",
   "license": "MIT",

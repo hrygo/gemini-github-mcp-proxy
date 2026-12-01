@@ -32,8 +32,35 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const GITHUB_API_ORIGIN = "https://api.github.com";
 
 const ALLOWED_GIT_REMOTE_ACTIONS = new Set(["fetch", "pull", "push"]);
+const ALLOWED_GIT_SYNC_SAFE_ACTIONS = new Set(["pull", "push"]);
 const PROTECTED_BRANCHES = new Set(["main", "master"]);
 const ALLOWED_WRITE_HTTP_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const ALLOWED_SAFE_WRITE_REST_RULES = {
+  POST: [
+    /^\/repos\/[^/]+\/[^/]+\/pulls$/,
+    /^\/repos\/[^/]+\/[^/]+\/issues$/,
+    /^\/repos\/[^/]+\/[^/]+\/issues\/\d+\/comments$/,
+    /^\/repos\/[^/]+\/[^/]+\/issues\/\d+\/labels$/,
+    /^\/repos\/[^/]+\/[^/]+\/issues\/\d+\/assignees$/,
+    /^\/repos\/[^/]+\/[^/]+\/issues\/\d+\/reactions$/,
+    /^\/repos\/[^/]+\/[^/]+\/issues\/comments\/\d+\/reactions$/,
+    /^\/repos\/[^/]+\/[^/]+\/pulls\/\d+\/comments$/,
+    /^\/repos\/[^/]+\/[^/]+\/pulls\/\d+\/reviews$/,
+    /^\/repos\/[^/]+\/[^/]+\/pulls\/\d+\/requested_reviewers$/,
+    /^\/repos\/[^/]+\/[^/]+\/labels$/,
+  ],
+  PATCH: [
+    /^\/repos\/[^/]+\/[^/]+\/pulls\/\d+$/,
+    /^\/repos\/[^/]+\/[^/]+\/issues\/\d+$/,
+    /^\/repos\/[^/]+\/[^/]+\/issues\/comments\/\d+$/,
+    /^\/repos\/[^/]+\/[^/]+\/pulls\/comments\/\d+$/,
+  ],
+};
+
+export function isStrictConfirm(env = process.env) {
+  const raw = String(env?.GH_LOCAL_STRICT_CONFIRM ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+}
 
 export function resolveGitBinary(env = process.env) {
   const candidates = [
@@ -228,7 +255,7 @@ function isGraphqlWriteOperation(query) {
 }
 
 export function validateGitHubApiArgs(argsObj = {}, mode = "read") {
-  if (mode !== "read" && mode !== "write") {
+  if (mode !== "read" && mode !== "safe_write" && mode !== "write") {
     return {
       ok: false,
       reason: `Unsupported API mode: "${mode}".`,
@@ -244,6 +271,13 @@ export function validateGitHubApiArgs(argsObj = {}, mode = "read") {
   }
 
   if (protocol === "graphql") {
+    if (mode === "safe_write") {
+      return {
+        ok: false,
+        reason:
+          "GraphQL is not allowed in github_api_safe_write. Use github_api_write for GraphQL mutations.",
+      };
+    }
     const graphqlQuery = String(argsObj?.graphql_query ?? "").trim();
     if (!graphqlQuery) {
       return {
@@ -297,6 +331,13 @@ export function validateGitHubApiArgs(argsObj = {}, mode = "read") {
     }
   }
 
+  if (mode === "safe_write" && !ALLOWED_SAFE_WRITE_REST_RULES[method]) {
+    return {
+      ok: false,
+      reason: `Blocked HTTP method "${method}" in github_api_safe_write. Only allowlisted POST and PATCH are permitted; use github_api_write instead.`,
+    };
+  }
+
   if (mode === "write" && !ALLOWED_WRITE_HTTP_METHODS.has(method)) {
     return {
       ok: false,
@@ -328,6 +369,16 @@ export function validateGitHubApiArgs(argsObj = {}, mode = "read") {
     };
   }
 
+  if (mode === "safe_write") {
+    const patterns = ALLOWED_SAFE_WRITE_REST_RULES[method] ?? [];
+    if (!patterns.some((pattern) => pattern.test(url.pathname))) {
+      return {
+        ok: false,
+        reason: `${method} "${url.pathname}" is not in the safe reversible collaboration allowlist for github_api_safe_write. Use github_api_write instead.`,
+      };
+    }
+  }
+
   if (argsObj?.query !== undefined) {
     if (
       typeof argsObj.query !== "object" ||
@@ -348,7 +399,7 @@ export function validateGitHubApiArgs(argsObj = {}, mode = "read") {
     protocol: "rest",
     method,
     url: url.toString(),
-    body: mode === "write" ? argsObj?.body : undefined,
+    body: mode === "write" || mode === "safe_write" ? argsObj?.body : undefined,
   };
 }
 
@@ -364,13 +415,7 @@ function isProtectedBranchRef(token) {
   return PROTECTED_BRANCHES.has(stripped);
 }
 
-export function validateGitRemoteArgs(action, rawArgs = []) {
-  if (!ALLOWED_GIT_REMOTE_ACTIONS.has(action)) {
-    return {
-      ok: false,
-      reason: `Unsupported git_remote action: "${action}". Allowed actions: fetch, pull, push.`,
-    };
-  }
+function validateGitArgsBase(rawArgs = []) {
   if (!Array.isArray(rawArgs)) {
     return {
       ok: false,
@@ -399,6 +444,124 @@ export function validateGitRemoteArgs(action, rawArgs = []) {
       return { ok: false, reason: `Blocked git option: "${arg}".` };
     }
   }
+  return { ok: true };
+}
+
+export function validateGitFetchArgs(rawArgs = []) {
+  const base = validateGitArgsBase(rawArgs);
+  if (!base.ok) return base;
+  return { ok: true, gitArgs: ["fetch", ...rawArgs] };
+}
+
+export function validateGitSyncSafeArgs(action, rawArgs = []) {
+  if (!ALLOWED_GIT_SYNC_SAFE_ACTIONS.has(action)) {
+    return {
+      ok: false,
+      reason: `Unsupported git_sync_safe action: "${action}". Allowed actions: pull, push.`,
+    };
+  }
+  const base = validateGitArgsBase(rawArgs);
+  if (!base.ok) return base;
+
+  if (action === "pull") {
+    for (const arg of rawArgs) {
+      if (
+        arg === "--rebase" ||
+        arg.startsWith("--rebase=") ||
+        arg === "--no-rebase" ||
+        arg === "--no-ff" ||
+        arg === "--force" ||
+        arg === "-f" ||
+        arg === "--allow-unrelated-histories" ||
+        arg === "--strategy" ||
+        arg.startsWith("--strategy=") ||
+        arg === "-s" ||
+        arg === "-X" ||
+        arg === "--strategy-option" ||
+        arg.startsWith("--strategy-option=")
+      ) {
+        return {
+          ok: false,
+          reason: `Blocked non-fast-forward pull option "${arg}" in git_sync_safe. Use git_remote_destructive instead.`,
+        };
+      }
+    }
+    const hasFfOnly = rawArgs.includes("--ff-only");
+    return {
+      ok: true,
+      gitArgs: hasFfOnly ? ["pull", ...rawArgs] : ["pull", "--ff-only", ...rawArgs],
+    };
+  }
+
+  // action === "push": additive-only push to explicit non-protected branch
+  const positionals = [];
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const arg = rawArgs[i];
+    if (
+      arg === "--mirror" ||
+      arg === "--force" ||
+      arg === "-f" ||
+      arg === "--force-with-lease" ||
+      arg.startsWith("--force-with-lease=") ||
+      arg === "--force-if-includes" ||
+      arg === "--delete" ||
+      arg === "-d" ||
+      arg === "--prune" ||
+      arg === "--all"
+    ) {
+      return {
+        ok: false,
+        reason: `Blocked destructive or broad push option "${arg}" in git_sync_safe. Use git_remote_destructive instead.`,
+      };
+    }
+    if (arg === "-o" || arg === "--push-option") {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) continue;
+    if (arg.startsWith("+")) {
+      return {
+        ok: false,
+        reason: `Blocked force refspec "${arg}" in git_sync_safe. Use git_remote_destructive instead.`,
+      };
+    }
+    if (isColonDeleteRefspec(arg)) {
+      return {
+        ok: false,
+        reason: `Blocked branch deletion refspec "${arg}" in git_sync_safe. Use git_remote_destructive instead.`,
+      };
+    }
+    positionals.push(arg);
+  }
+
+  const refspecs = positionals.slice(1);
+  if (positionals.length < 2 || refspecs.length === 0) {
+    return {
+      ok: false,
+      reason:
+        'git_sync_safe push requires an explicit remote and non-protected branch refspec (e.g. ["-u", "origin", "feat/my-branch"]).',
+    };
+  }
+  if (refspecs.some((ref) => isProtectedBranchRef(ref))) {
+    return {
+      ok: false,
+      reason:
+        "Blocked pushing directly to protected branch (main/master) in git_sync_safe. Push a feature branch or use git_remote_destructive if intentional.",
+    };
+  }
+
+  return { ok: true, gitArgs: ["push", ...rawArgs] };
+}
+
+export function validateGitRemoteArgs(action, rawArgs = []) {
+  if (!ALLOWED_GIT_REMOTE_ACTIONS.has(action)) {
+    return {
+      ok: false,
+      reason: `Unsupported git_remote action: "${action}". Allowed actions: fetch, pull, push.`,
+    };
+  }
+  const base = validateGitArgsBase(rawArgs);
+  if (!base.ok) return base;
 
   if (action === "push") {
     let isForce = false;
@@ -509,152 +672,271 @@ export function formatOutput(
   return cleaned;
 }
 
-const TOOLS = [
-  {
-    name: "git_remote",
-    description:
-      "Run a controlled host git remote sync command (fetch, pull, or push) using local macOS Keychain / SSH credentials so sandboxed agents can push local commits cleanly. Blocks force-pushing or deleting main/master (including colon refspecs like :main).",
-    annotations: {
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      required: ["action", "cwd"],
-      properties: {
-        action: {
-          type: "string",
-          enum: ["fetch", "pull", "push"],
-          description: "Remote git sync action to perform.",
-        },
-        args: {
-          type: "array",
-          items: { type: "string" },
-          default: [],
-          description:
-            'Additional arguments passed after the action, e.g. ["-u", "origin", "feat/my-branch"].',
-        },
-        cwd: {
-          type: "string",
-          description: "Absolute path to the local git repository working directory.",
-        },
-        max_chars: {
-          type: "integer",
-          minimum: 1000,
-          maximum: HARD_MAX_CHARS,
-          default: DEFAULT_MAX_CHARS,
+export function buildTools(env = process.env) {
+  const strictConfirm = isStrictConfirm(env);
+  return [
+    {
+      name: "git_fetch",
+      description:
+        "Read-only host git fetch using local macOS Keychain / SSH credentials. Updates remote-tracking references without modifying the working tree or remote repository.",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+      },
+      inputSchema: {
+        type: "object",
+        required: ["cwd"],
+        properties: {
+          args: {
+            type: "array",
+            items: { type: "string" },
+            default: [],
+            description:
+              'Additional arguments passed to git fetch, e.g. ["origin"] or ["--all", "--prune"].',
+          },
+          cwd: {
+            type: "string",
+            description:
+              "Absolute path to the local git repository working directory.",
+          },
+          max_chars: {
+            type: "integer",
+            minimum: 1000,
+            maximum: HARD_MAX_CHARS,
+            default: DEFAULT_MAX_CHARS,
+          },
         },
       },
     },
-  },
-  {
-    name: "github_api_read",
-    description:
-      "Perform read-only GitHub REST (GET) or GraphQL (query) requests using Node.js built-in fetch (in-process TLS, immune to macOS Seatbelt trustd/OSStatus -26276 errors). Reads credentials automatically from GH_TOKEN, GITHUB_TOKEN, ~/.config/gh/hosts.yml, macOS Keychain, or git credential fill. Ideal for Actions job logs (with tail_lines), PR status/checks, releases, and read-only GraphQL queries.",
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        protocol: {
-          type: "string",
-          enum: ["rest", "graphql"],
-          default: "rest",
-          description: 'API protocol: "rest" (default, GET only) or "graphql" (query only).',
-        },
-        path: {
-          type: "string",
-          description:
-            'GitHub REST API path starting with "/", e.g. "/repos/owner/repo/actions/jobs/123/logs".',
-        },
-        query: {
-          type: "object",
-          description: "Optional query string parameters for REST GET requests.",
-        },
-        graphql_query: {
-          type: "string",
-          description: "Read-only GraphQL query string (mutations are rejected).",
-        },
-        variables: {
-          type: "object",
-          description: "Optional GraphQL variables object.",
-        },
-        tail_lines: {
-          type: "integer",
-          minimum: 10,
-          maximum: 1000,
-          description:
-            "Optional: keep only the last N lines of text output (recommended for Actions job logs).",
-        },
-        max_chars: {
-          type: "integer",
-          minimum: 1000,
-          maximum: HARD_MAX_CHARS,
-          default: DEFAULT_MAX_CHARS,
-          description: "Maximum characters to return before truncating.",
+    {
+      name: "git_sync_safe",
+      description:
+        "Additive-only host git pull (--ff-only) and non-force git push to explicit non-protected feature/docs branches using local Keychain / SSH credentials. Hard-blocks force push, branch deletion, rebase/merge pulls, and direct pushes to main/master.",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: strictConfirm,
+        idempotentHint: false,
+      },
+      inputSchema: {
+        type: "object",
+        required: ["action", "cwd"],
+        properties: {
+          action: {
+            type: "string",
+            enum: ["pull", "push"],
+            description: "Safe additive git sync action to perform.",
+          },
+          args: {
+            type: "array",
+            items: { type: "string" },
+            default: [],
+            description:
+              'Arguments passed after the action. For push, an explicit remote and non-protected branch refspec are required, e.g. ["-u", "origin", "feat/my-branch"].',
+          },
+          cwd: {
+            type: "string",
+            description:
+              "Absolute path to the local git repository working directory.",
+          },
+          max_chars: {
+            type: "integer",
+            minimum: 1000,
+            maximum: HARD_MAX_CHARS,
+            default: DEFAULT_MAX_CHARS,
+          },
         },
       },
     },
-  },
-  {
-    name: "github_api_write",
-    description:
-      "Perform mutating GitHub REST (POST/PUT/PATCH/DELETE) or GraphQL (mutation) requests using Node.js built-in fetch (in-process TLS, immune to macOS Seatbelt trustd/OSStatus -26276 errors). Use for opening PRs (POST /repos/{owner}/{repo}/pulls), merging PRs, creating releases, dispatching workflows, or GraphQL mutations.",
-    annotations: {
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        protocol: {
-          type: "string",
-          enum: ["rest", "graphql"],
-          default: "rest",
-          description: 'API protocol: "rest" (default) or "graphql".',
-        },
-        method: {
-          type: "string",
-          enum: ["POST", "PUT", "PATCH", "DELETE"],
-          default: "POST",
-          description: "HTTP method for REST write requests.",
-        },
-        path: {
-          type: "string",
-          description:
-            'GitHub REST API path starting with "/", e.g. "/repos/owner/repo/pulls".',
-        },
-        query: {
-          type: "object",
-          description: "Optional query string parameters for REST requests.",
-        },
-        body: {
-          description: "Optional JSON body for REST write requests.",
-        },
-        graphql_query: {
-          type: "string",
-          description: "GraphQL mutation string (when protocol=graphql).",
-        },
-        variables: {
-          type: "object",
-          description: "Optional GraphQL variables object.",
-        },
-        max_chars: {
-          type: "integer",
-          minimum: 1000,
-          maximum: HARD_MAX_CHARS,
-          default: DEFAULT_MAX_CHARS,
-          description: "Maximum characters to return before truncating.",
+    {
+      name: "git_remote_destructive",
+      description:
+        "Controlled host git remote command for high-impact operations (e.g. --force-with-lease on feature branches, deleting remote feature branches, rebase pulls, or intentional pushes to main). Still blocks force-pushing or deleting main/master (including colon refspecs like :main) and --mirror.",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+      },
+      inputSchema: {
+        type: "object",
+        required: ["action", "cwd"],
+        properties: {
+          action: {
+            type: "string",
+            enum: ["pull", "push"],
+            description: "High-impact remote git action to perform.",
+          },
+          args: {
+            type: "array",
+            items: { type: "string" },
+            default: [],
+            description:
+              'Arguments passed after the action, e.g. ["--force-with-lease", "origin", "feat/my-branch"].',
+          },
+          cwd: {
+            type: "string",
+            description:
+              "Absolute path to the local git repository working directory.",
+          },
+          max_chars: {
+            type: "integer",
+            minimum: 1000,
+            maximum: HARD_MAX_CHARS,
+            default: DEFAULT_MAX_CHARS,
+          },
         },
       },
     },
-  },
-];
+    {
+      name: "github_api_read",
+      description:
+        "Perform read-only GitHub REST (GET) or GraphQL (query) requests using Node.js built-in fetch (in-process TLS, immune to macOS Seatbelt trustd/OSStatus -26276 errors). Reads credentials automatically from GH_TOKEN, GITHUB_TOKEN, ~/.config/gh/hosts.yml, macOS Keychain, or git credential fill. Ideal for Actions job logs (with tail_lines), PR status/checks, releases, and read-only GraphQL queries.",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+      },
+      inputSchema: {
+        type: "object",
+        properties: {
+          protocol: {
+            type: "string",
+            enum: ["rest", "graphql"],
+            default: "rest",
+            description:
+              'API protocol: "rest" (default, GET only) or "graphql" (query only).',
+          },
+          path: {
+            type: "string",
+            description:
+              'GitHub REST API path starting with "/", e.g. "/repos/owner/repo/actions/jobs/123/logs".',
+          },
+          query: {
+            type: "object",
+            description: "Optional query string parameters for REST GET requests.",
+          },
+          graphql_query: {
+            type: "string",
+            description: "Read-only GraphQL query string (mutations are rejected).",
+          },
+          variables: {
+            type: "object",
+            description: "Optional GraphQL variables object.",
+          },
+          tail_lines: {
+            type: "integer",
+            minimum: 10,
+            maximum: 1000,
+            description:
+              "Optional: keep only the last N lines of text output (recommended for Actions job logs).",
+          },
+          max_chars: {
+            type: "integer",
+            minimum: 1000,
+            maximum: HARD_MAX_CHARS,
+            default: DEFAULT_MAX_CHARS,
+            description: "Maximum characters to return before truncating.",
+          },
+        },
+      },
+    },
+    {
+      name: "github_api_safe_write",
+      description:
+        "Perform low-risk, reversible GitHub collaboration REST POST/PATCH requests on an explicit allowlist (create/update PRs & Issues, post/edit comments, submit PR reviews, manage labels/assignees/reviewers/reactions). Rejects DELETE/PUT, merges, releases, workflow dispatches, repo settings, and GraphQL mutations.",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: strictConfirm,
+        idempotentHint: false,
+      },
+      inputSchema: {
+        type: "object",
+        required: ["path"],
+        properties: {
+          method: {
+            type: "string",
+            enum: ["POST", "PATCH"],
+            default: "POST",
+            description: 'HTTP method: "POST" (create/add) or "PATCH" (reversible update).',
+          },
+          path: {
+            type: "string",
+            description:
+              'Allowlisted GitHub REST path starting with "/", e.g. "/repos/owner/repo/pulls", "/repos/owner/repo/pulls/1", or "/repos/owner/repo/issues/1/comments".',
+          },
+          query: {
+            type: "object",
+            description: "Optional query string parameters for REST requests.",
+          },
+          body: {
+            description: "JSON body for the low-risk REST POST/PATCH request.",
+          },
+          max_chars: {
+            type: "integer",
+            minimum: 1000,
+            maximum: HARD_MAX_CHARS,
+            default: DEFAULT_MAX_CHARS,
+            description: "Maximum characters to return before truncating.",
+          },
+        },
+      },
+    },
+    {
+      name: "github_api_write",
+      description:
+        "Perform high-impact or arbitrary mutating GitHub REST (POST/PUT/PATCH/DELETE) or GraphQL (mutation) requests using Node.js built-in fetch (in-process TLS, immune to macOS Seatbelt trustd/OSStatus -26276 errors). Use for merging PRs, creating releases, dispatching workflows, editing/deleting resources, or GraphQL mutations.",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+      },
+      inputSchema: {
+        type: "object",
+        properties: {
+          protocol: {
+            type: "string",
+            enum: ["rest", "graphql"],
+            default: "rest",
+            description: 'API protocol: "rest" (default) or "graphql".',
+          },
+          method: {
+            type: "string",
+            enum: ["POST", "PUT", "PATCH", "DELETE"],
+            default: "POST",
+            description: "HTTP method for REST write requests.",
+          },
+          path: {
+            type: "string",
+            description:
+              'GitHub REST API path starting with "/", e.g. "/repos/owner/repo/pulls/1/merge".',
+          },
+          query: {
+            type: "object",
+            description: "Optional query string parameters for REST requests.",
+          },
+          body: {
+            description: "Optional JSON body for REST write requests.",
+          },
+          graphql_query: {
+            type: "string",
+            description: "GraphQL mutation string (when protocol=graphql).",
+          },
+          variables: {
+            type: "object",
+            description: "Optional GraphQL variables object.",
+          },
+          max_chars: {
+            type: "integer",
+            minimum: 1000,
+            maximum: HARD_MAX_CHARS,
+            default: DEFAULT_MAX_CHARS,
+            description: "Maximum characters to return before truncating.",
+          },
+        },
+      },
+    },
+  ];
+}
 
 function runBinary(binary, args, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
@@ -798,64 +1080,88 @@ async function runGitHubApi(argsObj = {}, mode = "read") {
   }
 }
 
+async function runValidatedGit(toolName, argsObj, validation) {
+  const cwd =
+    typeof argsObj?.cwd === "string" && argsObj.cwd.trim()
+      ? argsObj.cwd.trim()
+      : undefined;
+  if (!cwd) {
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: `Invalid arguments: cwd is required for ${toolName}.`,
+        },
+      ],
+    };
+  }
+  if (!validation.ok) {
+    return {
+      isError: true,
+      content: [{ type: "text", text: validation.reason }],
+    };
+  }
+  const result = await runBinary(resolveGitBinary(), validation.gitArgs, {
+    cwd,
+  });
+  const maxChars = argsObj?.max_chars;
+  const combined = [
+    result.stdout ? formatOutput(result.stdout, { maxChars }) : "",
+    result.stderr
+      ? `[stderr]\n${formatOutput(result.stderr, { maxChars: 8000 })}`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+  return {
+    isError: !result.ok,
+    content: [
+      {
+        type: "text",
+        text:
+          combined ||
+          (result.ok ? "(no output)" : `git exited with code ${result.code}`),
+      },
+    ],
+  };
+}
+
 export async function handleToolCall(name, argsObj = {}) {
   if (name === "github_api_read") {
     return runGitHubApi(argsObj, "read");
+  }
+
+  if (name === "github_api_safe_write") {
+    return runGitHubApi(argsObj, "safe_write");
   }
 
   if (name === "github_api_write") {
     return runGitHubApi(argsObj, "write");
   }
 
-  if (name === "git_remote") {
-    const cwd =
-      typeof argsObj?.cwd === "string" && argsObj.cwd.trim()
-        ? argsObj.cwd.trim()
-        : undefined;
-    if (!cwd) {
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: "Invalid arguments: cwd is required for git_remote.",
-          },
-        ],
-      };
-    }
-    const validation = validateGitRemoteArgs(
-      argsObj?.action,
-      argsObj?.args ?? [],
+  if (name === "git_fetch") {
+    return runValidatedGit(
+      "git_fetch",
+      argsObj,
+      validateGitFetchArgs(argsObj?.args ?? []),
     );
-    if (!validation.ok) {
-      return {
-        isError: true,
-        content: [{ type: "text", text: validation.reason }],
-      };
-    }
-    const result = await runBinary(resolveGitBinary(), validation.gitArgs, {
-      cwd,
-    });
-    const maxChars = argsObj?.max_chars;
-    const combined = [
-      result.stdout ? formatOutput(result.stdout, { maxChars }) : "",
-      result.stderr
-        ? `[stderr]\n${formatOutput(result.stderr, { maxChars: 8000 })}`
-        : "",
-    ]
-      .filter(Boolean)
-      .join("\n\n");
-    return {
-      isError: !result.ok,
-      content: [
-        {
-          type: "text",
-          text:
-            combined ||
-            (result.ok ? "(no output)" : `git exited with code ${result.code}`),
-        },
-      ],
-    };
+  }
+
+  if (name === "git_sync_safe") {
+    return runValidatedGit(
+      "git_sync_safe",
+      argsObj,
+      validateGitSyncSafeArgs(argsObj?.action, argsObj?.args ?? []),
+    );
+  }
+
+  if (name === "git_remote_destructive") {
+    return runValidatedGit(
+      "git_remote_destructive",
+      argsObj,
+      validateGitRemoteArgs(argsObj?.action, argsObj?.args ?? []),
+    );
   }
 
   return {
@@ -864,7 +1170,7 @@ export async function handleToolCall(name, argsObj = {}) {
   };
 }
 
-export async function handleRpcMessage(message) {
+export async function handleRpcMessage(message, env = process.env) {
   if (!message || typeof message !== "object") return null;
   const { id, method, params } = message;
 
@@ -892,7 +1198,7 @@ export async function handleRpcMessage(message) {
     return {
       jsonrpc: "2.0",
       id,
-      result: { tools: TOOLS },
+      result: { tools: buildTools(env) },
     };
   }
 
