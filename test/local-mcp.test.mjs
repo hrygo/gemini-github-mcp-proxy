@@ -1,10 +1,15 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   buildTools,
+  decodeGhKeychainValue,
   formatOutput,
   handleRpcMessage,
   isStrictConfirm,
+  readConfiguredTokenFile,
+  resolveGitHubToken,
   SERVER_INFO,
   stripAnsi,
   validateGitFetchArgs,
@@ -424,5 +429,49 @@ describe("gh-local-mcp", () => {
     });
     expect(unknownTool?.result?.isError).toBe(true);
     expect(unknownTool?.result?.content?.[0]?.text).toContain("Unknown tool");
+  });
+});
+
+describe("GitHub token resolution", () => {
+  it("decodes gh keychain values stored as go-keyring-base64", () => {
+    const token = "gho_testtoken0123456789";
+    const encoded = Buffer.from(token, "utf8").toString("base64");
+    expect(decodeGhKeychainValue(`go-keyring-base64:${encoded}`)).toBe(token);
+    expect(decodeGhKeychainValue("  gho_plain  ")).toBe("gho_plain");
+    expect(decodeGhKeychainValue("")).toBeNull();
+    expect(decodeGhKeychainValue("go-keyring-base64:")).toBeNull();
+    expect(decodeGhKeychainValue("go-keyring-base64:!!!!")).toBeNull();
+  });
+
+  it("prefers Keychain while falling back to the token file without it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "gh-token-"));
+    writeFileSync(join(dir, "token"), "gho_from_token_file\n", "utf8");
+    expect(readConfiguredTokenFile({ GH_CONFIG_DIR: dir })).toBe(
+      "gho_from_token_file",
+    );
+    expect(
+      resolveGitHubToken(
+        { GH_CONFIG_DIR: dir },
+        { keychainToken: "gho_from_keychain" },
+      ),
+    ).toBe("gho_from_keychain");
+    expect(
+      resolveGitHubToken({ GH_CONFIG_DIR: dir }, { keychainToken: null }),
+    ).toBe("gho_from_token_file");
+    expect(
+      resolveGitHubToken(
+        { GH_CONFIG_DIR: dir, GH_TOKEN: "gho_env" },
+        { keychainToken: null },
+      ),
+    ).toBe("gho_env");
+  });
+
+  it("honors an explicit GH_TOKEN_FILE path", () => {
+    const dir = mkdtempSync(join(tmpdir(), "gh-token-file-"));
+    const file = join(dir, "custom-token");
+    writeFileSync(file, "gho_explicit_token\n", "utf8");
+    expect(readConfiguredTokenFile({ GH_TOKEN_FILE: file })).toBe(
+      "gho_explicit_token",
+    );
   });
 });

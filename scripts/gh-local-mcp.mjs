@@ -176,8 +176,48 @@ export function parseGitCredentialPassword(output) {
   return null;
 }
 
+const KEYRING_BASE64_PREFIX = "go-keyring-base64:";
+
+// gh stores the token in macOS Keychain as `go-keyring-base64:<base64>`;
+// returning that raw string makes every API call fail with 401.
+export function decodeGhKeychainValue(value) {
+  const raw = String(value ?? "").trim();
+  if (!raw) return null;
+  if (!raw.startsWith(KEYRING_BASE64_PREFIX)) return raw;
+  const encoded = raw.slice(KEYRING_BASE64_PREFIX.length).trim();
+  if (!encoded) return null;
+  const decoded = Buffer.from(encoded, "base64").toString("utf8").trim();
+  if (!decoded || !/^[\x21-\x7e]+$/.test(decoded)) return null;
+  return decoded;
+}
+
+function readTokenFile(file) {
+  try {
+    if (!existsSync(file)) return null;
+    const token = readFileSync(file, "utf8").trim();
+    return token || null;
+  } catch {
+    return null;
+  }
+}
+
+// Fallback for hosts whose sandbox blocks `security`/Keychain access: a plain
+// 0600 token file keeps github_api_read working there.
+export function readConfiguredTokenFile(env = process.env) {
+  const explicit = env.GH_TOKEN_FILE?.trim();
+  if (explicit) {
+    const token = readTokenFile(explicit);
+    if (token) return token;
+  }
+  const configDir =
+    env.GH_CONFIG_DIR?.trim() || join(homedir(), ".config", "gh");
+  return readTokenFile(join(configDir, "token"));
+}
+
+let keychainProbeFailed = false;
+
 function readMacOsKeychainGhToken() {
-  if (process.platform !== "darwin") return null;
+  if (process.platform !== "darwin" || keychainProbeFailed) return null;
   try {
     const token = execFileSync(
       "/usr/bin/security",
@@ -188,8 +228,10 @@ function readMacOsKeychainGhToken() {
         stdio: ["ignore", "pipe", "ignore"],
       },
     ).trim();
-    return token || null;
+    return decodeGhKeychainValue(token);
   } catch {
+    // Sandboxed hosts deny the Keychain lookup; skip it for later calls too.
+    keychainProbeFailed = true;
     return null;
   }
 }
@@ -209,7 +251,7 @@ function readGitCredentialToken(env = process.env) {
   }
 }
 
-export function resolveGitHubToken(env = process.env) {
+export function resolveGitHubToken(env = process.env, options = {}) {
   const fromEnv = (env.GH_TOKEN || env.GITHUB_TOKEN || "").trim();
   if (fromEnv) return fromEnv;
 
@@ -222,12 +264,20 @@ export function resolveGitHubToken(env = process.env) {
       const token = parseGhHostsYamlToken(content, "github.com");
       if (token) return token;
     } catch {
-      // Fall through to Keychain / git credential fallback
+      // Fall through to Keychain / token file / git credential fallback
     }
   }
 
-  const fromKeychain = readMacOsKeychainGhToken();
+  const fromKeychain = Object.prototype.hasOwnProperty.call(
+    options,
+    "keychainToken",
+  )
+    ? options.keychainToken
+    : readMacOsKeychainGhToken();
   if (fromKeychain) return fromKeychain;
+
+  const fromFile = readConfiguredTokenFile(env);
+  if (fromFile) return fromFile;
 
   return readGitCredentialToken(env);
 }
@@ -986,7 +1036,7 @@ async function runGitHubApi(argsObj = {}, mode = "read") {
       content: [
         {
           type: "text",
-          text: "No GitHub token found. Set GH_TOKEN/GITHUB_TOKEN, authenticate via gh (Keychain or ~/.config/gh/hosts.yml), or configure git credentials for github.com.",
+          text: "No GitHub token found. Set GH_TOKEN/GITHUB_TOKEN, write the token to ~/.config/gh/token (or GH_TOKEN_FILE), authenticate via gh (Keychain or ~/.config/gh/hosts.yml), or configure git credentials for github.com.",
         },
       ],
     };

@@ -252,7 +252,7 @@ GH_LOCAL_STRICT_CONFIRM=1 gemini-github-mcp local-mcp
 * **`git_fetch`**（只读，`destructiveHint: false`）：执行本机 `git fetch`，只更新远程跟踪引用，不弹窗。
 * **`git_sync_safe`**（纯增量，`destructiveHint: false`）：执行 `git pull --ff-only` 与面向非保护分支的普通 `git push`（复用宿主机 macOS Keychain / SSH 凭据）；服务端硬性拦截强推、删分支、rebase/merge pull 以及直推 `main`/`master`。
 * **`git_remote_destructive`**（高影响，`destructiveHint: true`）：承接 feature 分支 `--force-with-lease`、删除远程 feature 分支、rebase pull 等操作，每次触发确认，且仍绝对禁止强推或删除 `main`/`master` 与 `--mirror`。
-* **`github_api_read`**（只读，`destructiveHint: false`）：纯 Node.js `fetch` 请求 GitHub REST `GET` 与 GraphQL `query`（进程内 OpenSSL TLS，不受 macOS `trustd` 沙箱拦截），支持 `tail_lines` 截取 CI 日志；自动按 `GH_TOKEN`/`GITHUB_TOKEN` → `~/.config/gh/hosts.yml`（支持多账号 `user:`）→ macOS Keychain → `git credential fill` 顺序读取凭据。
+* **`github_api_read`**（只读，`destructiveHint: false`）：纯 Node.js `fetch` 请求 GitHub REST `GET` 与 GraphQL `query`（进程内 OpenSSL TLS，不受 macOS `trustd` 沙箱拦截），支持 `tail_lines` 截取 CI 日志；自动按 `GH_TOKEN`/`GITHUB_TOKEN` → `~/.config/gh/hosts.yml`（支持多账号 `user:`）→ macOS Keychain（自动解码 `go-keyring-base64:`）→ `GH_TOKEN_FILE` 或 `~/.config/gh/token` → `git credential fill` 顺序读取凭据。宿主沙箱拦截 Keychain 时自动回落到权限 `0600` 的 `~/.config/gh/token`。
 * **`github_api_safe_write`**（低风险可逆协作，`destructiveHint: false`）：放行白名单内的可逆 `POST`/`PATCH` 协作操作（创建或更新 PR/Issue、发表或编辑评论、提交 PR Review、管理标签/Assignee/Reviewer/Reaction）。
 * **`github_api_write`**（高影响，`destructiveHint: true`）：执行合并 PR、发 Release、触发 workflow、`PUT`/`PATCH`/`DELETE` 与 GraphQL `mutation`，每次触发确认。
 
