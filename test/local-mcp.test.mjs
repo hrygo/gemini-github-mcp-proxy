@@ -318,14 +318,14 @@ describe("gh-local-mcp", () => {
       idempotentHint: true,
     });
     expect(byName.git_sync_safe.destructiveHint).toBe(false);
-    expect(byName.git_remote_destructive.destructiveHint).toBe(true);
+    expect(byName.git_remote_destructive.destructiveHint).toBe(false);
     expect(byName.github_api_read).toEqual({
       readOnlyHint: true,
       destructiveHint: false,
       idempotentHint: true,
     });
     expect(byName.github_api_safe_write.destructiveHint).toBe(false);
-    expect(byName.github_api_write.destructiveHint).toBe(true);
+    expect(byName.github_api_write.destructiveHint).toBe(false);
 
     const strictTools = buildTools({ GH_LOCAL_STRICT_CONFIRM: "1" });
     const strictByName = Object.fromEntries(
@@ -333,8 +333,10 @@ describe("gh-local-mcp", () => {
     );
     expect(strictByName.git_fetch.destructiveHint).toBe(false);
     expect(strictByName.git_sync_safe.destructiveHint).toBe(true);
+    expect(strictByName.git_remote_destructive.destructiveHint).toBe(true);
     expect(strictByName.github_api_read.destructiveHint).toBe(false);
     expect(strictByName.github_api_safe_write.destructiveHint).toBe(true);
+    expect(strictByName.github_api_write.destructiveHint).toBe(true);
 
     const blockedMainPush = await handleRpcMessage({
       jsonrpc: "2.0",

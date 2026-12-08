@@ -2,6 +2,30 @@
 
 本文件记录项目的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.2.0] - 2026-12-09
+
+### 新增
+
+- **云端 Worker 零干扰自动化注解分级**：默认启用 `auto` 模式（支持 `MCP_ANNOTATION_MODE=strict` 或 `/mcp/strict` 切换），`openWorldHint: false`，除 `delete_repository` 外常规开发、Git、PR 合并与 CI 操作均标为 `destructiveHint: false`。
+- **新增精简/策略 Profile**：支持 `/mcp/dev`、`/mcp/ci`、`/mcp/auto`、`/mcp/strict`，并支持与 `/readonly`、`/insiders` 组合。
+- **新增 5 个 Worker 内置聚合工具**：
+  - `repo_overview`：单次调用获取仓库元数据、根目录文件列表与最近 5 条 commit。
+  - `batch_get_file_contents`：受控并发（最多 5 并发）一次性拉取最多 20 个文件。
+  - `get_pr_full_context`：单次调用获取 PR 元数据、变更文件 diff 片段、最近评论与 Check runs。
+  - `get_failed_ci_summary`：一步拉取最新失败 workflow run、失败 job/step 与末尾日志（支持 `302` 签名跳转不泄漏 `Authorization` 头）。
+  - `commit_and_open_pr`：通过 GitHub Git Data API 在单次调用内原子化建/更分支、批量提交增删改文件并创建/复用 Draft PR（在 `/mcp/readonly` 自动隐藏并禁用）。
+- **内置 MCP 自动化工作流与全局引导**：在 `initialize` 响应自动声明 `capabilities.prompts` 与 `instructions`，并提供 `auto_issue_to_pr`、`auto_fix_ci`、`auto_pr_review` 三个标准工作流 Prompt。
+
+### 变更
+
+- **默认功能全面性优先**：`UPSTREAM_TOOLSETS` 默认值升级为 `all`。
+- **上游可靠性与 Workers 运行时加固**：隔离上游 `401`/鉴权 `403` 为 JSON-RPC 工具错误（防止触发 Gemini OAuth 重连弹窗）；支持 `404` 会话自愈（含 `notifications/initialized` 握手）、`429`/5xx/网络重试、`notifications/*` `202` 兜底、未消费响应体自动 `cancel()`、缺失 `type` 的 `inputSchema` 补齐以及 `tools/call` 超长输出头尾截断（默认 24,000 字符）。
+- **`local-mcp` 低风险免确认**：`git_remote_destructive` 与 `github_api_write` 默认改为 `destructiveHint: false`（`GH_LOCAL_STRICT_CONFIRM=1` 可恢复逐次确认），仍硬性禁止强推/删除 `main`/`master` 与 `--mirror`。
+
+### 安全
+
+- 升级 `ws`/`miniflare`/`wrangler`/`workerd` 依赖并同步 `allowScripts`，消除高危漏洞（`npm audit --audit-level=high` 0 漏洞）。
+
 ## [2.1.0] - 2026-12-01
 
 ### 新增

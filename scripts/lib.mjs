@@ -118,7 +118,7 @@ export function isSubdomainSetupError(output) {
   );
 }
 
-export const DEFAULT_TOOLSETS = "default,actions,projects,labels";
+export const DEFAULT_TOOLSETS = "all";
 
 export const KNOWN_TOOLSETS = new Set([
   "default",

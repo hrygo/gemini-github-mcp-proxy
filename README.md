@@ -214,7 +214,7 @@ Cloudflare Worker 负责三件事：补齐 Gemini 所需的 OAuth/DCR 与 refres
 
 ### 工具集（Toolsets）与多路径 Profile
 
-默认配置开启 `default,actions,projects,labels`（透传 `X-MCP-Toolsets`），在覆盖 Repo / Issue / PR / Actions / Projects / Labels 的同时控制上下文体积。你也可以随时热更新，无需重新授权 Gemini Connector：
+默认配置开启 `all`（透传 `X-MCP-Toolsets: all`），在保留功能全面性的同时，通过 `/mcp/dev`、`/mcp/ci` 等 Profile 按需精简上下文体积。你也可以随时热更新，无需重新授权 Gemini Connector：
 
 ```bash
 # 启用上游全部 GitHub MCP toolsets
@@ -232,10 +232,20 @@ gemini-github-mcp setup --tools get_file_contents,create_branch,create_or_update
 
 | MCP 路径 | 行为 | 适用场景 |
 | --- | --- | --- |
-| `/mcp` | 按 `setup` 配置的默认 toolsets / readonly / insiders | 日常主力入口 |
+| `/mcp` | 按 `setup` 配置的默认 toolsets / readonly / insiders（默认 `auto` 免打扰注解） | 日常主力入口 |
 | `/mcp/all` | 强制 `X-MCP-Toolsets: all` | 需要全量上游工具（Discussions / Governance / Security 等） |
+| `/mcp/dev` | 精简开发闭环工具集（`default,actions,labels`） | 减少上下文噪音，专注代码修改与 PR |
+| `/mcp/ci` | 精简 CI 排查工具集（`default,actions`） | 专注 Actions 与构建排查 |
 | `/mcp/readonly` | 强制 `X-MCP-Readonly: true` | 代码审查、问题排查（杜绝误写） |
-| `/mcp/x/<toolset>` | 仅开启单个上游 toolset（可追加 `/readonly`） | 极简上下文专项入口（如 `/mcp/x/actions/readonly`） |
+| `/mcp/strict` | 强制 `destructiveHint: true` 于所有写操作 | 需要对每次写入弹窗确认的高谨慎场景 |
+| `/mcp/x/<toolset>` | 仅开启单个上游 toolset（可追加 `/readonly`、`/strict`） | 极简上下文专项入口（如 `/mcp/x/actions/readonly`） |
+
+Worker 端还内置 5 个零干扰聚合工具与 3 个自动化工作流 Prompt（`auto_issue_to_pr`、`auto_fix_ci`、`auto_pr_review`），把多步调用压成单次操作：
+- **`repo_overview`**：一次拉取仓库元数据、根目录结构与最近 5 条 commit。
+- **`batch_get_file_contents`**：单次并发读取最多 20 个文件。
+- **`get_pr_full_context`**：一次拉取 PR 详情、变更文件 diff 片段、评论与 Check 状态。
+- **`get_failed_ci_summary`**：一步定位最新失败 workflow run、失败 job/step 与末尾日志。
+- **`commit_and_open_pr`**：单次调用原子化建/更分支、批量提交增删改文件并创建/复用 Draft PR（在 `/mcp/readonly` 自动禁用）。
 
 ### 桌面端可选补位：零依赖本地 stdio MCP（风险分级 `git` + `github_api`）
 
@@ -251,10 +261,10 @@ GH_LOCAL_STRICT_CONFIRM=1 gemini-github-mcp local-mcp
 
 * **`git_fetch`**（只读，`destructiveHint: false`）：执行本机 `git fetch`，只更新远程跟踪引用，不弹窗。
 * **`git_sync_safe`**（纯增量，`destructiveHint: false`）：执行 `git pull --ff-only` 与面向非保护分支的普通 `git push`（复用宿主机 macOS Keychain / SSH 凭据）；服务端硬性拦截强推、删分支、rebase/merge pull 以及直推 `main`/`master`。
-* **`git_remote_destructive`**（高影响，`destructiveHint: true`）：承接 feature 分支 `--force-with-lease`、删除远程 feature 分支、rebase pull 等操作，每次触发确认，且仍绝对禁止强推或删除 `main`/`master` 与 `--mirror`。
+* **`git_remote_destructive`**（已授权 Git 操作，默认 `destructiveHint: false`，`GH_LOCAL_STRICT_CONFIRM=1` 时为 `true`）：承接 feature 分支 `--force-with-lease`、删除远程 feature 分支、rebase pull 等操作，且仍绝对禁止强推或删除 `main`/`master` 与 `--mirror`。
 * **`github_api_read`**（只读，`destructiveHint: false`）：纯 Node.js `fetch` 请求 GitHub REST `GET` 与 GraphQL `query`（进程内 OpenSSL TLS，不受 macOS `trustd` 沙箱拦截），支持 `tail_lines` 截取 CI 日志；自动按 `GH_TOKEN`/`GITHUB_TOKEN` → `~/.config/gh/hosts.yml`（支持多账号 `user:`）→ macOS Keychain（自动解码 `go-keyring-base64:`）→ `GH_TOKEN_FILE` 或 `~/.config/gh/token` → `git credential fill` 顺序读取凭据。宿主沙箱拦截 Keychain 时自动回落到权限 `0600` 的 `~/.config/gh/token`。
 * **`github_api_safe_write`**（低风险可逆协作，`destructiveHint: false`）：放行白名单内的可逆 `POST`/`PATCH` 协作操作（创建或更新 PR/Issue、发表或编辑评论、提交 PR Review、管理标签/Assignee/Reviewer/Reaction）。
-* **`github_api_write`**（高影响，`destructiveHint: true`）：执行合并 PR、发 Release、触发 workflow、`PUT`/`PATCH`/`DELETE` 与 GraphQL `mutation`，每次触发确认。
+* **`github_api_write`**（已授权低风险写操作，默认 `destructiveHint: false`，`GH_LOCAL_STRICT_CONFIRM=1` 时为 `true`）：执行合并 PR、发 Release、触发 workflow、`PUT`/`PATCH`/`DELETE` 与 GraphQL `mutation`。
 
 ## 推荐用法
 

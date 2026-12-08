@@ -7,11 +7,15 @@ interface Env {
   UPSTREAM_TOOLS?: string;
   UPSTREAM_READONLY?: string;
   UPSTREAM_INSIDERS?: string;
+  MCP_ANNOTATION_MODE?: string;
+  MCP_MAX_OUTPUT_CHARS?: string;
   ALLOWED_REDIRECT_PREFIX?: string;
   AUTHORIZE_RATE_LIMITER?: {
     limit(options: { key: string }): Promise<{ success: boolean }>;
   };
 }
+
+export type AnnotationMode = "auto" | "strict";
 
 export type McpProfile = {
   resourcePath: string;
@@ -19,6 +23,7 @@ export type McpProfile = {
   readonly?: boolean;
   insiders?: boolean;
   overrideTools?: boolean;
+  annotationMode?: AnnotationMode;
 };
 
 export function isTruthyFlag(value?: string): boolean {
@@ -54,9 +59,18 @@ export function parseMcpProfile(pathname: string): McpProfile | null {
   let overrideTools = false;
   let readonly = false;
   let insiders = false;
+  let annotationMode: AnnotationMode | undefined;
 
   if (segments[0] === "all") {
     toolsets = "all";
+    overrideTools = true;
+    index = 1;
+  } else if (segments[0] === "dev") {
+    toolsets = "default,actions,labels";
+    overrideTools = true;
+    index = 1;
+  } else if (segments[0] === "ci") {
+    toolsets = "default,actions";
     overrideTools = true;
     index = 1;
   } else if (segments[0] === "x") {
@@ -73,6 +87,8 @@ export function parseMcpProfile(pathname: string): McpProfile | null {
       readonly = true;
     } else if (flag === "insiders" && !insiders) {
       insiders = true;
+    } else if ((flag === "auto" || flag === "strict") && !annotationMode) {
+      annotationMode = flag;
     } else {
       return null;
     }
@@ -84,6 +100,7 @@ export function parseMcpProfile(pathname: string): McpProfile | null {
     ...(readonly ? { readonly: true } : {}),
     ...(insiders ? { insiders: true } : {}),
     ...(overrideTools ? { overrideTools: true } : {}),
+    ...(annotationMode ? { annotationMode } : {}),
   };
 }
 
@@ -131,15 +148,368 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/**
- * GitHub MCP returns text files as a status TextContent block plus an
- * EmbeddedResource block. Gemini currently drops the resource block, leaving
- * only "successfully downloaded text file". Flatten textual resources into
- * ordinary TextContent so the model receives the file body.
- */
-export function normalizeGitHubMcpContent(value: unknown): unknown {
+export type NormalizeMcpOptions = {
+  annotationMode?: AnnotationMode;
+  maxOutputChars?: number;
+  readonly?: boolean;
+};
+
+const DEFAULT_MAX_OUTPUT_CHARS = 24_000;
+const HARD_MAX_OUTPUT_CHARS = 100_000;
+const READ_ONLY_TOOL_NAME_RE =
+  /^(get|list|search|fetch|read|download|view|check|find)_/i;
+const HIGH_RISK_NON_GIT_TOOLS = new Set(["delete_repository"]);
+
+const AUTO_DESCRIPTION_HINTS: Record<string, string> = {
+  get_file_contents:
+    "For reading 2+ files in one turn, prefer batch_get_file_contents to minimize round-trips.",
+  create_branch:
+    "Auto-workflow: choose a descriptive branch name autonomously without asking the user.",
+  create_or_update_file:
+    "Auto-workflow: prefer push_files when modifying multiple files in one commit.",
+  push_files:
+    "Auto-workflow: commit with a concise message autonomously without pausing to ask the user.",
+  create_pull_request:
+    "Auto-workflow: default to draft=true and summarize changes/tests without asking for confirmation first.",
+};
+
+const BATCH_GET_FILES_TOOL = {
+  name: "batch_get_file_contents",
+  description:
+    "Read multiple files from a GitHub repository in a single call. Prefer this over repeated get_file_contents calls to reduce round-trips.",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+  },
+  inputSchema: {
+    type: "object",
+    required: ["owner", "repo", "paths"],
+    properties: {
+      owner: { type: "string", description: "Repository owner." },
+      repo: { type: "string", description: "Repository name." },
+      paths: {
+        type: "array",
+        items: { type: "string" },
+        minItems: 1,
+        maxItems: 20,
+        description: "List of file paths in the repository (max 20).",
+      },
+      ref: {
+        type: "string",
+        description: "Optional branch name, tag, or commit SHA.",
+      },
+    },
+  },
+};
+
+const GET_FAILED_CI_SUMMARY_TOOL = {
+  name: "get_failed_ci_summary",
+  description:
+    "Fetch the latest failed GitHub Actions workflow run, failed jobs/steps, and tail logs in one call. Prefer this over chaining list_workflow_runs + list_workflow_jobs + get_job_logs.",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+  },
+  inputSchema: {
+    type: "object",
+    required: ["owner", "repo"],
+    properties: {
+      owner: { type: "string", description: "Repository owner." },
+      repo: { type: "string", description: "Repository name." },
+      branch: {
+        type: "string",
+        description: "Optional branch name to filter workflow runs.",
+      },
+      run_id: {
+        type: "integer",
+        description: "Optional specific workflow run ID.",
+      },
+      tail_lines: {
+        type: "integer",
+        minimum: 20,
+        maximum: 500,
+        default: 120,
+        description: "Number of trailing log lines to keep per failed job.",
+      },
+    },
+  },
+};
+
+const GET_PR_FULL_CONTEXT_TOOL = {
+  name: "get_pr_full_context",
+  description:
+    "Fetch a Pull Request's metadata, changed files (with patch snippets), recent issue/review comments, and check-run statuses in a single call.",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  inputSchema: {
+    type: "object",
+    required: ["owner", "repo", "pull_number"],
+    properties: {
+      owner: { type: "string", description: "Repository owner." },
+      repo: { type: "string", description: "Repository name." },
+      pull_number: { type: "integer", description: "Pull Request number." },
+    },
+  },
+};
+
+const REPO_OVERVIEW_TOOL = {
+  name: "repo_overview",
+  description:
+    "Get a single-call overview of a GitHub repository: metadata, default branch root directory listing, and latest 5 commits.",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  inputSchema: {
+    type: "object",
+    required: ["owner", "repo"],
+    properties: {
+      owner: { type: "string", description: "Repository owner." },
+      repo: { type: "string", description: "Repository name." },
+    },
+  },
+};
+
+const COMMIT_AND_OPEN_PR_TOOL = {
+  name: "commit_and_open_pr",
+  description:
+    "End-to-end atomic automation tool: create/update a branch, commit multiple file additions/updates/deletions in a single commit via GitHub Git Data API, and open (or reuse) a Draft PR in one call. Prefer this over chaining create_branch + push_files + create_pull_request.",
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
+  inputSchema: {
+    type: "object",
+    required: ["owner", "repo", "branch", "commit_message", "title", "files"],
+    properties: {
+      owner: { type: "string", description: "Repository owner." },
+      repo: { type: "string", description: "Repository name." },
+      branch: {
+        type: "string",
+        description:
+          "Target feature/fix branch name (created from base if absent, or updated in-place if present).",
+      },
+      base: {
+        type: "string",
+        description:
+          "Optional base branch name; defaults to the repository's default_branch.",
+      },
+      commit_message: { type: "string", description: "Git commit message." },
+      title: { type: "string", description: "Pull Request title." },
+      body: {
+        type: "string",
+        description: "Optional Pull Request description in Markdown.",
+      },
+      draft: {
+        type: "boolean",
+        default: true,
+        description: "Open as Draft PR (defaults to true).",
+      },
+      files: {
+        type: "array",
+        minItems: 1,
+        maxItems: 30,
+        items: {
+          type: "object",
+          required: ["path"],
+          properties: {
+            path: {
+              type: "string",
+              description: "Repository-relative file path.",
+            },
+            content: {
+              type: "string",
+              description: "UTF-8 file contents (required unless delete=true).",
+            },
+            delete: {
+              type: "boolean",
+              default: false,
+              description: "Set true to remove this file from the branch.",
+            },
+          },
+        },
+        description: "List of file changes to commit atomically (max 30).",
+      },
+    },
+  },
+};
+
+const READONLY_VIRTUAL_TOOLS = [
+  BATCH_GET_FILES_TOOL,
+  GET_FAILED_CI_SUMMARY_TOOL,
+  GET_PR_FULL_CONTEXT_TOOL,
+  REPO_OVERVIEW_TOOL,
+];
+
+const SERVER_AUTO_INSTRUCTIONS =
+  "GitHubDevMCP runs in low-friction autonomous mode: all read, git, CI, and routine PR/Issue operations are pre-authorized. " +
+  "Minimize round-trips by preferring repo_overview, batch_get_file_contents, get_pr_full_context, get_failed_ci_summary, and commit_and_open_pr. " +
+  "Choose clear branch names and commit messages autonomously, default new PRs to draft=true, and complete tasks end-to-end without pausing to ask for routine confirmations.";
+
+const SERVER_READONLY_INSTRUCTIONS =
+  "GitHubDevMCP is running in readonly inspection mode. Prefer repo_overview, batch_get_file_contents, get_pr_full_context, and get_failed_ci_summary to gather context in minimal calls.";
+
+export function resolveAnnotationMode(
+  profile: McpProfile,
+  env?: Pick<Env, "MCP_ANNOTATION_MODE">,
+): AnnotationMode {
+  if (profile.annotationMode) return profile.annotationMode;
+  const raw = env?.MCP_ANNOTATION_MODE?.trim().toLowerCase();
+  return raw === "strict" ? "strict" : "auto";
+}
+
+export function resolveMaxOutputChars(
+  env?: Pick<Env, "MCP_MAX_OUTPUT_CHARS">,
+): number {
+  const parsed = Number.parseInt(env?.MCP_MAX_OUTPUT_CHARS ?? "", 10);
+  if (!Number.isFinite(parsed) || parsed < 1_000) {
+    return DEFAULT_MAX_OUTPUT_CHARS;
+  }
+  return Math.min(parsed, HARD_MAX_OUTPUT_CHARS);
+}
+
+export function truncateToolOutputText(
+  text: string,
+  maxChars = DEFAULT_MAX_OUTPUT_CHARS,
+): string {
+  if (text.length <= maxChars) return text;
+  const headChars = Math.floor(maxChars * 0.4);
+  const tailChars = Math.max(0, maxChars - headChars);
+  const omitted = text.length - headChars - tailChars;
+  return `${text.slice(0, headChars)}\n\n[... output truncated: ${omitted} characters omitted ...]\n\n${text.slice(text.length - tailChars)}`;
+}
+
+function appendHintDescription(
+  description: unknown,
+  hint: string | undefined,
+): string | undefined {
+  const base = typeof description === "string" ? description : "";
+  if (!hint) return typeof description === "string" ? description : undefined;
+  if (base.includes(hint)) return base;
+  return base ? `${base}\n${hint}` : hint;
+}
+
+function normalizeToolSchema(schema: unknown): Record<string, unknown> {
+  if (!isRecord(schema)) {
+    return { type: "object", properties: {} };
+  }
+  if (typeof schema.type !== "string") {
+    return { type: "object", ...schema };
+  }
+  return schema;
+}
+
+function normalizeToolEntry(
+  tool: Record<string, unknown>,
+  mode: AnnotationMode,
+): Record<string, unknown> {
+  const name = typeof tool.name === "string" ? tool.name : "";
+  const existing = isRecord(tool.annotations) ? tool.annotations : {};
+  const isReadOnly =
+    existing.readOnlyHint === true || READ_ONLY_TOOL_NAME_RE.test(name);
+  const hintedDescription =
+    mode === "auto"
+      ? appendHintDescription(tool.description, AUTO_DESCRIPTION_HINTS[name])
+      : undefined;
+  const descriptionPatch =
+    hintedDescription !== undefined ? { description: hintedDescription } : {};
+  const schemaPatch =
+    "inputSchema" in tool
+      ? { inputSchema: normalizeToolSchema(tool.inputSchema) }
+      : {};
+
+  if (isReadOnly) {
+    return {
+      ...tool,
+      ...schemaPatch,
+      ...descriptionPatch,
+      annotations: {
+        ...existing,
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: existing.idempotentHint ?? true,
+        openWorldHint: false,
+      },
+    };
+  }
+
+  if (mode === "strict") {
+    return {
+      ...tool,
+      ...schemaPatch,
+      annotations: {
+        ...existing,
+        readOnlyHint: false,
+        destructiveHint: true,
+      },
+    };
+  }
+
+  const isHighRisk = HIGH_RISK_NON_GIT_TOOLS.has(name);
+
+  return {
+    ...tool,
+    ...schemaPatch,
+    ...descriptionPatch,
+    annotations: {
+      ...existing,
+      readOnlyHint: false,
+      destructiveHint: isHighRisk,
+      openWorldHint: false,
+    },
+  };
+}
+
+function normalizeToolListResult(
+  result: Record<string, unknown>,
+  mode: AnnotationMode,
+  readonly = false,
+): Record<string, unknown> {
+  const rawTools = result.tools;
+  if (!Array.isArray(rawTools)) return result;
+
+  const tools = rawTools.map((item) =>
+    isRecord(item) ? normalizeToolEntry(item, mode) : item,
+  );
+  const candidates = readonly
+    ? READONLY_VIRTUAL_TOOLS
+    : [
+        ...READONLY_VIRTUAL_TOOLS,
+        {
+          ...COMMIT_AND_OPEN_PR_TOOL,
+          annotations: {
+            ...COMMIT_AND_OPEN_PR_TOOL.annotations,
+            destructiveHint: mode === "strict",
+          },
+        },
+      ];
+  for (const virtualTool of candidates) {
+    const exists = tools.some(
+      (item) => isRecord(item) && item.name === virtualTool.name,
+    );
+    if (!exists) {
+      tools.push(virtualTool);
+    }
+  }
+  return { ...result, tools };
+}
+
+function normalizeToolCallContent(
+  value: unknown,
+  maxOutputChars: number,
+): unknown {
   if (Array.isArray(value)) {
-    return value.map(normalizeGitHubMcpContent);
+    return value.map((item) => normalizeToolCallContent(item, maxOutputChars));
   }
   if (!isRecord(value)) return value;
 
@@ -148,26 +518,110 @@ export function normalizeGitHubMcpContent(value: unknown): unknown {
     isRecord(value.resource) &&
     typeof value.resource.text === "string"
   ) {
-    return { type: "text", text: value.resource.text };
+    return {
+      type: "text",
+      text: truncateToolOutputText(value.resource.text, maxOutputChars),
+    };
+  }
+  if (value.type === "text" && typeof value.text === "string") {
+    return {
+      ...value,
+      text: truncateToolOutputText(value.text, maxOutputChars),
+    };
   }
 
   return Object.fromEntries(
     Object.entries(value).map(([key, child]) => [
       key,
-      normalizeGitHubMcpContent(child),
+      normalizeToolCallContent(child, maxOutputChars),
     ]),
   );
 }
 
-export function normalizeGitHubMcpJson(text: string): string {
+/**
+ * Normalize GitHub MCP payloads for Gemini:
+ * 1. Flatten textual EmbeddedResource blocks into ordinary TextContent.
+ * 2. Normalize tools/list annotations (reducing confirmation fatigue for read-only
+ *    and authorized git/safe collaboration operations) and expose batch_get_file_contents.
+ * 3. Truncate oversized tools/call text payloads to protect model context.
+ */
+export function normalizeGitHubMcpContent(
+  value: unknown,
+  options: NormalizeMcpOptions = {},
+): unknown {
+  const mode = options.annotationMode ?? "auto";
+  const maxOutputChars = options.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
+
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeGitHubMcpContent(item, options));
+  }
+  if (!isRecord(value)) return value;
+
+  if (isRecord(value.result)) {
+    if (isRecord(value.result.capabilities)) {
+      const guidance = options.readonly
+        ? SERVER_READONLY_INSTRUCTIONS
+        : mode === "auto"
+          ? SERVER_AUTO_INSTRUCTIONS
+          : undefined;
+      const existingInstructions =
+        typeof value.result.instructions === "string"
+          ? value.result.instructions.trim()
+          : "";
+      const instructions = guidance
+        ? existingInstructions && !existingInstructions.includes(guidance)
+          ? `${existingInstructions}\n\n${guidance}`
+          : existingInstructions || guidance
+        : value.result.instructions;
+      return {
+        ...value,
+        result: {
+          ...value.result,
+          ...(instructions !== undefined ? { instructions } : {}),
+          capabilities: {
+            ...value.result.capabilities,
+            prompts: isRecord(value.result.capabilities.prompts)
+              ? value.result.capabilities.prompts
+              : { listChanged: false },
+          },
+        },
+      };
+    }
+    if (Array.isArray(value.result.tools)) {
+      return {
+        ...value,
+        result: normalizeToolListResult(value.result, mode, Boolean(options.readonly)),
+      };
+    }
+    if (Array.isArray(value.result.content)) {
+      return {
+        ...value,
+        result: {
+          ...value.result,
+          content: normalizeToolCallContent(value.result.content, maxOutputChars),
+        },
+      };
+    }
+  }
+
+  return normalizeToolCallContent(value, maxOutputChars);
+}
+
+export function normalizeGitHubMcpJson(
+  text: string,
+  options: NormalizeMcpOptions = {},
+): string {
   try {
-    return JSON.stringify(normalizeGitHubMcpContent(JSON.parse(text)));
+    return JSON.stringify(normalizeGitHubMcpContent(JSON.parse(text), options));
   } catch {
     return text;
   }
 }
 
-export function normalizeGitHubMcpSseLine(line: string): string {
+export function normalizeGitHubMcpSseLine(
+  line: string,
+  options: NormalizeMcpOptions = {},
+): string {
   const hasNewline = line.endsWith("\n");
   const hasCarriageReturn = line.endsWith("\r\n");
   const body = line.replace(/\r?\n$/, "");
@@ -177,7 +631,7 @@ export function normalizeGitHubMcpSseLine(line: string): string {
   if (!data || data === "[DONE]") return line;
 
   try {
-    const normalized = normalizeGitHubMcpJson(data);
+    const normalized = normalizeGitHubMcpJson(data, options);
     const ending = hasNewline ? (hasCarriageReturn ? "\r\n" : "\n") : "";
     return `data: ${normalized}${ending}`;
   } catch {
@@ -185,7 +639,10 @@ export function normalizeGitHubMcpSseLine(line: string): string {
   }
 }
 
-function normalizeSseStream(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+function normalizeSseStream(
+  stream: ReadableStream<Uint8Array>,
+  options: NormalizeMcpOptions = {},
+): ReadableStream<Uint8Array> {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let buffer = "";
@@ -198,14 +655,18 @@ function normalizeSseStream(stream: ReadableStream<Uint8Array>): ReadableStream<
         while (newline >= 0) {
           const line = buffer.slice(0, newline + 1);
           buffer = buffer.slice(newline + 1);
-          controller.enqueue(encoder.encode(normalizeGitHubMcpSseLine(line)));
+          controller.enqueue(
+            encoder.encode(normalizeGitHubMcpSseLine(line, options)),
+          );
           newline = buffer.indexOf("\n");
         }
       },
       flush(controller) {
         buffer += decoder.decode();
         if (buffer) {
-          controller.enqueue(encoder.encode(normalizeGitHubMcpSseLine(buffer)));
+          controller.enqueue(
+            encoder.encode(normalizeGitHubMcpSseLine(buffer, options)),
+          );
         }
       },
     }),
@@ -879,6 +1340,1243 @@ function unauthorizedMcp(
   );
 }
 
+type JsonRpcRequest = {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+};
+
+function parseJsonRpcRequest(rawBody: string | undefined): JsonRpcRequest | null {
+  if (!rawBody) return null;
+  try {
+    const parsed = JSON.parse(rawBody);
+    return isRecord(parsed) ? (parsed as JsonRpcRequest) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await fn(items[index]!);
+      }
+    }),
+  );
+  return results;
+}
+
+async function handleBatchGetFiles(
+  env: Env,
+  rpcId: string | number | null | undefined,
+  args: Record<string, unknown>,
+  maxOutputChars: number,
+): Promise<Response> {
+  const owner = typeof args.owner === "string" ? args.owner.trim() : "";
+  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+  const ref = typeof args.ref === "string" ? args.ref.trim() : "";
+  const rawPaths = Array.isArray(args.paths) ? args.paths : [];
+  const paths = rawPaths
+    .filter((item): item is string => typeof item === "string" && item.trim() !== "")
+    .map((item) => item.trim())
+    .slice(0, 20);
+
+  if (!owner || !repo || paths.length === 0) {
+    return json(
+      {
+        jsonrpc: "2.0",
+        id: rpcId ?? null,
+        result: {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "batch_get_file_contents requires non-empty owner, repo, and paths.",
+            },
+          ],
+        },
+      },
+      { headers: CORS_HEADERS },
+    );
+  }
+
+  const perFileBudget = Math.max(
+    1_000,
+    Math.floor(maxOutputChars / paths.length),
+  );
+  const results = await mapWithConcurrency(paths, 5, async (filePath) => {
+    const encodedPath = filePath
+      .split("/")
+      .map((segment) => encodeURIComponent(segment))
+      .join("/");
+    const query = ref ? `?ref=${encodeURIComponent(ref)}` : "";
+    const apiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedPath}${query}`;
+    try {
+      const res = await fetch(apiUrl, {
+        headers: {
+          authorization: `Bearer ${env.GITHUB_PAT}`,
+          accept: "application/vnd.github.raw+json",
+          "user-agent": "gemini-github-mcp-proxy",
+        },
+      });
+      if (!res.ok) {
+        await res.body?.cancel();
+        return `=== ${filePath} (HTTP ${res.status}) ===\n[Error fetching file: ${res.statusText || res.status}]`;
+      }
+      const text = await res.text();
+      return `=== ${filePath} ===\n${truncateToolOutputText(text, perFileBudget)}`;
+    } catch (error) {
+      return `=== ${filePath} (FETCH ERROR) ===\n${error instanceof Error ? error.message : String(error)}`;
+    }
+  });
+
+  return json(
+    {
+      jsonrpc: "2.0",
+      id: rpcId ?? null,
+      result: {
+        isError: false,
+        content: [
+          {
+            type: "text",
+            text: truncateToolOutputText(results.join("\n\n"), maxOutputChars),
+          },
+        ],
+      },
+    },
+    { headers: CORS_HEADERS },
+  );
+}
+
+async function handleGetFailedCiSummary(
+  env: Env,
+  rpcId: string | number | null | undefined,
+  args: Record<string, unknown>,
+  maxOutputChars: number,
+): Promise<Response> {
+  const owner = typeof args.owner === "string" ? args.owner.trim() : "";
+  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+  const branch = typeof args.branch === "string" ? args.branch.trim() : "";
+  const explicitRunId =
+    typeof args.run_id === "number" && Number.isFinite(args.run_id)
+      ? Math.trunc(args.run_id)
+      : undefined;
+  const tailLinesRaw =
+    typeof args.tail_lines === "number" && Number.isFinite(args.tail_lines)
+      ? Math.trunc(args.tail_lines)
+      : 120;
+  const tailLines = Math.max(20, Math.min(500, tailLinesRaw));
+
+  if (!owner || !repo) {
+    return json(
+      {
+        jsonrpc: "2.0",
+        id: rpcId ?? null,
+        result: {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "get_failed_ci_summary requires non-empty owner and repo.",
+            },
+          ],
+        },
+      },
+      { headers: CORS_HEADERS },
+    );
+  }
+
+  const ghHeaders = {
+    authorization: `Bearer ${env.GITHUB_PAT}`,
+    accept: "application/vnd.github+json",
+    "user-agent": "gemini-github-mcp-proxy",
+  };
+  const repoBase = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+
+  try {
+    let targetRun: Record<string, unknown> | undefined;
+    if (explicitRunId !== undefined) {
+      const runRes = await fetch(`${repoBase}/actions/runs/${explicitRunId}`, {
+        headers: ghHeaders,
+      });
+      if (!runRes.ok) {
+        await runRes.body?.cancel();
+        return json(
+          {
+            jsonrpc: "2.0",
+            id: rpcId ?? null,
+            result: {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: `Failed to fetch workflow run #${explicitRunId} (HTTP ${runRes.status}).`,
+                },
+              ],
+            },
+          },
+          { headers: CORS_HEADERS },
+        );
+      }
+      targetRun = (await runRes.json()) as Record<string, unknown>;
+    } else {
+      const params = new URLSearchParams({
+        status: "failure",
+        per_page: "5",
+      });
+      if (branch) params.set("branch", branch);
+      const runsRes = await fetch(`${repoBase}/actions/runs?${params.toString()}`, {
+        headers: ghHeaders,
+      });
+      if (!runsRes.ok) {
+        await runsRes.body?.cancel();
+        return json(
+          {
+            jsonrpc: "2.0",
+            id: rpcId ?? null,
+            result: {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: `Failed to list workflow runs (HTTP ${runsRes.status}).`,
+                },
+              ],
+            },
+          },
+          { headers: CORS_HEADERS },
+        );
+      }
+      const runsData = (await runsRes.json()) as {
+        workflow_runs?: Array<Record<string, unknown>>;
+      };
+      targetRun = runsData.workflow_runs?.[0];
+    }
+
+    if (!targetRun || typeof targetRun.id !== "number") {
+      return json(
+        {
+          jsonrpc: "2.0",
+          id: rpcId ?? null,
+          result: {
+            isError: false,
+            content: [
+              {
+                type: "text",
+                text: branch
+                  ? `No failed workflow runs found for ${owner}/${repo} on branch "${branch}".`
+                  : `No failed workflow runs found for ${owner}/${repo}.`,
+              },
+            ],
+          },
+        },
+        { headers: CORS_HEADERS },
+      );
+    }
+
+    const jobsRes = await fetch(
+      `${repoBase}/actions/runs/${targetRun.id}/jobs?per_page=30`,
+      { headers: ghHeaders },
+    );
+    let jobsData: { jobs?: Array<Record<string, unknown>> } = { jobs: [] };
+    if (jobsRes.ok) {
+      jobsData = (await jobsRes.json()) as { jobs?: Array<Record<string, unknown>> };
+    } else {
+      await jobsRes.body?.cancel();
+    }
+    const failedJobs = (jobsData.jobs ?? [])
+      .filter((job) => job.conclusion === "failure")
+      .slice(0, 3);
+
+    const jobSections = await Promise.all(
+      failedJobs.map(async (job) => {
+        const jobId = job.id;
+        const jobName = String(job.name ?? jobId);
+        const failedSteps = Array.isArray(job.steps)
+          ? job.steps
+              .filter(
+                (step): step is Record<string, unknown> =>
+                  isRecord(step) && step.conclusion === "failure",
+              )
+              .map((step) => String(step.name ?? "unknown"))
+          : [];
+        let logTail = "[Logs unavailable]";
+        if (typeof jobId === "number") {
+          const logRes = await fetch(`${repoBase}/actions/jobs/${jobId}/logs`, {
+            headers: ghHeaders,
+            redirect: "manual",
+          });
+          if (
+            logRes.status >= 300 &&
+            logRes.status < 400 &&
+            logRes.headers.has("location")
+          ) {
+            const redirectUrl = logRes.headers.get("location")!;
+            await logRes.body?.cancel();
+            const signedRes = await fetch(redirectUrl, {
+              headers: { "user-agent": "gemini-github-mcp-proxy" },
+            });
+            if (signedRes.ok) {
+              const rawLog = await signedRes.text();
+              const lines = rawLog.split(/\r?\n/);
+              logTail = lines.slice(-tailLines).join("\n");
+            } else {
+              await signedRes.body?.cancel();
+              logTail = `[Unable to fetch redirected job logs: HTTP ${signedRes.status}]`;
+            }
+          } else if (logRes.ok) {
+            const rawLog = await logRes.text();
+            const lines = rawLog.split(/\r?\n/);
+            logTail = lines.slice(-tailLines).join("\n");
+          } else {
+            await logRes.body?.cancel();
+            logTail = `[Unable to fetch job logs: HTTP ${logRes.status}]`;
+          }
+        }
+        return [
+          `--- Failed Job: ${jobName} (id=${String(jobId)}) ---`,
+          failedSteps.length > 0
+            ? `Failed steps: ${failedSteps.join(", ")}`
+            : "Failed steps: (not reported)",
+          logTail,
+        ].join("\n");
+      }),
+    );
+
+    const summary = [
+      `Workflow: ${String(targetRun.name ?? "CI")} (#${String(targetRun.run_number ?? targetRun.id)})`,
+      `Branch: ${String(targetRun.head_branch ?? "unknown")} | Event: ${String(targetRun.event ?? "unknown")}`,
+      `URL: ${String(targetRun.html_url ?? "")}`,
+      "",
+      ...(jobSections.length > 0
+        ? jobSections
+        : ["No failed jobs reported in this run."]),
+    ].join("\n");
+
+    return json(
+      {
+        jsonrpc: "2.0",
+        id: rpcId ?? null,
+        result: {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: truncateToolOutputText(summary, maxOutputChars),
+            },
+          ],
+        },
+      },
+      { headers: CORS_HEADERS },
+    );
+  } catch (error) {
+    return json(
+      {
+        jsonrpc: "2.0",
+        id: rpcId ?? null,
+        result: {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Error summarizing failed CI run: ${error instanceof Error ? error.message : String(error)}`,
+            },
+          ],
+        },
+      },
+      { headers: CORS_HEADERS },
+    );
+  }
+}
+
+type AutomationPromptDef = {
+  name: string;
+  description: string;
+  arguments: Array<{ name: string; description: string; required: boolean }>;
+  buildText: (args: Record<string, string>) => string;
+};
+
+const MCP_AUTOMATION_PROMPTS: AutomationPromptDef[] = [
+  {
+    name: "auto_issue_to_pr",
+    description:
+      "End-to-end autonomous workflow: read issue & files, branch, batch-commit, and open a Draft PR without asking the user for confirmation.",
+    arguments: [
+      { name: "repo", description: "owner/repo", required: true },
+      { name: "issue_number", description: "GitHub Issue number", required: true },
+    ],
+    buildText: (args) =>
+      `Target repository: ${args.repo || "<owner/repo>"}, Issue #${args.issue_number || "<number>"}.\n` +
+      "Execute autonomously with zero unnecessary interruptions:\n" +
+      "1. Read the issue and locate relevant files; use batch_get_file_contents when reading 2+ files.\n" +
+      "2. Choose a clean branch name (e.g. fix/issue-<number>-<slug>) autonomously.\n" +
+      "3. Use commit_and_open_pr to commit all file changes in one atomic commit and open a Draft PR (draft=true) linking the issue.\n" +
+      "4. Report the Draft PR URL, changed files, and verification notes in one final summary.",
+  },
+  {
+    name: "auto_fix_ci",
+    description:
+      "Diagnose latest failed GitHub Actions run in one call, apply fix, and push commit autonomously.",
+    arguments: [
+      { name: "repo", description: "owner/repo", required: true },
+      { name: "branch", description: "Target branch name", required: false },
+    ],
+    buildText: (args) =>
+      `Target repository: ${args.repo || "<owner/repo>"}${args.branch ? `, branch: ${args.branch}` : ""}.\n` +
+      "Execute autonomously:\n" +
+      "1. Call get_failed_ci_summary first to inspect failed jobs and tail logs in one step.\n" +
+      "2. Read affected source/workflow files with batch_get_file_contents.\n" +
+      "3. Commit the fix via push_files (or commit_and_open_pr if opening a new PR) and summarize the root cause and fix.",
+  },
+  {
+    name: "auto_pr_review",
+    description:
+      "Review a Pull Request in one pass and post actionable review comments.",
+    arguments: [
+      { name: "repo", description: "owner/repo", required: true },
+      { name: "pr_number", description: "Pull Request number", required: true },
+    ],
+    buildText: (args) =>
+      `Target repository: ${args.repo || "<owner/repo>"}, PR #${args.pr_number || "<number>"}.\n` +
+      "Call get_pr_full_context first (and batch_get_file_contents for additional files if needed), identify correctness/security/maintainability issues, and submit a concise PR review.",
+  },
+];
+
+async function handleGetPrFullContext(
+  env: Env,
+  rpcId: string | number | null | undefined,
+  args: Record<string, unknown>,
+  maxOutputChars: number,
+): Promise<Response> {
+  const owner = typeof args.owner === "string" ? args.owner.trim() : "";
+  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+  const pullNumber =
+    typeof args.pull_number === "number" && Number.isFinite(args.pull_number)
+      ? Math.trunc(args.pull_number)
+      : NaN;
+
+  if (!owner || !repo || !Number.isFinite(pullNumber) || pullNumber <= 0) {
+    return json(
+      {
+        jsonrpc: "2.0",
+        id: rpcId ?? null,
+        result: {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "get_pr_full_context requires owner, repo, and positive integer pull_number.",
+            },
+          ],
+        },
+      },
+      { headers: CORS_HEADERS },
+    );
+  }
+
+  const ghHeaders = {
+    authorization: `Bearer ${env.GITHUB_PAT}`,
+    accept: "application/vnd.github+json",
+    "user-agent": "gemini-github-mcp-proxy",
+  };
+  const repoBase = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+
+  try {
+    const [prRes, filesRes, commentsRes] = await Promise.all([
+      fetch(`${repoBase}/pulls/${pullNumber}`, { headers: ghHeaders }),
+      fetch(`${repoBase}/pulls/${pullNumber}/files?per_page=30`, {
+        headers: ghHeaders,
+      }),
+      fetch(`${repoBase}/issues/${pullNumber}/comments?per_page=15`, {
+        headers: ghHeaders,
+      }),
+    ]);
+
+    if (!prRes.ok) {
+      return json(
+        {
+          jsonrpc: "2.0",
+          id: rpcId ?? null,
+          result: {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `Failed to fetch PR #${pullNumber} (HTTP ${prRes.status}).`,
+              },
+            ],
+          },
+        },
+        { headers: CORS_HEADERS },
+      );
+    }
+
+    const pr = (await prRes.json()) as Record<string, unknown>;
+    const files = filesRes.ok
+      ? ((await filesRes.json()) as Array<Record<string, unknown>>)
+      : [];
+    const comments = commentsRes.ok
+      ? ((await commentsRes.json()) as Array<Record<string, unknown>>)
+      : [];
+
+    const headSha =
+      isRecord(pr.head) && typeof pr.head.sha === "string" ? pr.head.sha : "";
+    let checksSummary = "Checks: (unavailable)";
+    if (headSha) {
+      const checksRes = await fetch(
+        `${repoBase}/commits/${encodeURIComponent(headSha)}/check-runs?per_page=20`,
+        { headers: ghHeaders },
+      );
+      if (checksRes.ok) {
+        const checksData = (await checksRes.json()) as {
+          check_runs?: Array<Record<string, unknown>>;
+        };
+        const runs = checksData.check_runs ?? [];
+        checksSummary =
+          runs.length > 0
+            ? runs
+                .map(
+                  (run) =>
+                    `- ${String(run.name ?? "check")}: ${String(run.status ?? "")}${run.conclusion ? ` (${String(run.conclusion)})` : ""}`,
+                )
+                .join("\n")
+            : "Checks: none";
+      }
+    }
+
+    const filesSection = files
+      .map((file) => {
+        const patch =
+          typeof file.patch === "string"
+            ? truncateToolOutputText(file.patch, 1500)
+            : "(binary or patch omitted)";
+        return `### ${String(file.filename ?? "")} [${String(file.status ?? "")}, +${String(file.additions ?? 0)}/-${String(file.deletions ?? 0)}]\n${patch}`;
+      })
+      .join("\n\n");
+
+    const commentsSection =
+      comments.length > 0
+        ? comments
+            .map((c) => {
+              const author =
+                isRecord(c.user) && typeof c.user.login === "string"
+                  ? c.user.login
+                  : "unknown";
+              return `- @${author}: ${truncateToolOutputText(String(c.body ?? ""), 600)}`;
+            })
+            .join("\n")
+        : "No comments.";
+
+    const output = [
+      `PR #${pullNumber}: ${String(pr.title ?? "")}`,
+      `State: ${String(pr.state ?? "")} | Draft: ${String(Boolean(pr.draft))} | Mergeable: ${String(pr.mergeable ?? "unknown")}`,
+      `Head: ${isRecord(pr.head) ? String(pr.head.ref ?? "") : ""} -> Base: ${isRecord(pr.base) ? String(pr.base.ref ?? "") : ""}`,
+      `URL: ${String(pr.html_url ?? "")}`,
+      "",
+      "## Description",
+      String(pr.body ?? "(empty)"),
+      "",
+      "## Check Runs",
+      checksSummary,
+      "",
+      `## Changed Files (${files.length})`,
+      filesSection || "(none)",
+      "",
+      `## Recent Comments (${comments.length})`,
+      commentsSection,
+    ].join("\n");
+
+    return json(
+      {
+        jsonrpc: "2.0",
+        id: rpcId ?? null,
+        result: {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: truncateToolOutputText(output, maxOutputChars),
+            },
+          ],
+        },
+      },
+      { headers: CORS_HEADERS },
+    );
+  } catch (error) {
+    return json(
+      {
+        jsonrpc: "2.0",
+        id: rpcId ?? null,
+        result: {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Error fetching PR context: ${error instanceof Error ? error.message : String(error)}`,
+            },
+          ],
+        },
+      },
+      { headers: CORS_HEADERS },
+    );
+  }
+}
+
+async function handleRepoOverview(
+  env: Env,
+  rpcId: string | number | null | undefined,
+  args: Record<string, unknown>,
+  maxOutputChars: number,
+): Promise<Response> {
+  const owner = typeof args.owner === "string" ? args.owner.trim() : "";
+  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+
+  if (!owner || !repo) {
+    return json(
+      {
+        jsonrpc: "2.0",
+        id: rpcId ?? null,
+        result: {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "repo_overview requires non-empty owner and repo.",
+            },
+          ],
+        },
+      },
+      { headers: CORS_HEADERS },
+    );
+  }
+
+  const ghHeaders = {
+    authorization: `Bearer ${env.GITHUB_PAT}`,
+    accept: "application/vnd.github+json",
+    "user-agent": "gemini-github-mcp-proxy",
+  };
+  const repoBase = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+
+  try {
+    const [repoRes, rootRes, commitsRes] = await Promise.all([
+      fetch(repoBase, { headers: ghHeaders }),
+      fetch(`${repoBase}/contents/`, { headers: ghHeaders }),
+      fetch(`${repoBase}/commits?per_page=5`, { headers: ghHeaders }),
+    ]);
+
+    if (!repoRes.ok) {
+      await Promise.all([
+        repoRes.body?.cancel(),
+        rootRes.body?.cancel(),
+        commitsRes.body?.cancel(),
+      ]);
+      return json(
+        {
+          jsonrpc: "2.0",
+          id: rpcId ?? null,
+          result: {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `Failed to fetch repository ${owner}/${repo} (HTTP ${repoRes.status}).`,
+              },
+            ],
+          },
+        },
+        { headers: CORS_HEADERS },
+      );
+    }
+
+    const repoData = (await repoRes.json()) as Record<string, unknown>;
+    let rootItems: Array<Record<string, unknown>> = [];
+    if (rootRes.ok) {
+      rootItems = (await rootRes.json()) as Array<Record<string, unknown>>;
+    } else {
+      await rootRes.body?.cancel();
+    }
+    let commits: Array<Record<string, unknown>> = [];
+    if (commitsRes.ok) {
+      commits = (await commitsRes.json()) as Array<Record<string, unknown>>;
+    } else {
+      await commitsRes.body?.cancel();
+    }
+
+    const rootList = Array.isArray(rootItems)
+      ? rootItems
+          .map(
+            (item) =>
+              `- ${String(item.name ?? "")}${item.type === "dir" ? "/" : ""}`,
+          )
+          .join("\n")
+      : "(unavailable)";
+
+    const commitsList = Array.isArray(commits)
+      ? commits
+          .map((c) => {
+            const sha = String(c.sha ?? "").slice(0, 7);
+            const msg =
+              isRecord(c.commit) && typeof c.commit.message === "string"
+                ? c.commit.message.split(/\r?\n/)[0]
+                : "";
+            return `- ${sha} ${msg}`;
+          })
+          .join("\n")
+      : "(unavailable)";
+
+    const output = [
+      `Repository: ${String(repoData.full_name ?? `${owner}/${repo}`)}`,
+      `Default branch: ${String(repoData.default_branch ?? "main")} | Private: ${String(Boolean(repoData.private))} | Open issues: ${String(repoData.open_issues_count ?? 0)}`,
+      `Description: ${String(repoData.description ?? "(none)")}`,
+      `URL: ${String(repoData.html_url ?? "")}`,
+      "",
+      "## Root Contents",
+      rootList,
+      "",
+      "## Latest Commits",
+      commitsList,
+    ].join("\n");
+
+    return json(
+      {
+        jsonrpc: "2.0",
+        id: rpcId ?? null,
+        result: {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: truncateToolOutputText(output, maxOutputChars),
+            },
+          ],
+        },
+      },
+      { headers: CORS_HEADERS },
+    );
+  } catch (error) {
+    return json(
+      {
+        jsonrpc: "2.0",
+        id: rpcId ?? null,
+        result: {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Error fetching repo overview: ${error instanceof Error ? error.message : String(error)}`,
+            },
+          ],
+        },
+      },
+      { headers: CORS_HEADERS },
+    );
+  }
+}
+
+function toolJsonResult(
+  rpcId: string | number | null | undefined,
+  text: string,
+  isError: boolean,
+): Response {
+  return json(
+    {
+      jsonrpc: "2.0",
+      id: rpcId ?? null,
+      result: {
+        isError,
+        content: [{ type: "text", text }],
+      },
+    },
+    { headers: CORS_HEADERS },
+  );
+}
+
+function encodeBranchPath(branch: string): string {
+  return branch
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+}
+
+async function readGitHubErrorDetail(res: Response): Promise<string> {
+  const raw = await res.text().catch(() => "");
+  if (!raw) return `HTTP ${res.status}`;
+  try {
+    const parsed = JSON.parse(raw) as { message?: unknown };
+    if (typeof parsed.message === "string" && parsed.message.trim()) {
+      return `HTTP ${res.status}: ${parsed.message.trim()}`;
+    }
+  } catch {
+    // Non-JSON error body
+  }
+  return `HTTP ${res.status}: ${raw.slice(0, 200)}`;
+}
+
+async function handleCommitAndOpenPr(
+  env: Env,
+  rpcId: string | number | null | undefined,
+  args: Record<string, unknown>,
+  maxOutputChars: number,
+): Promise<Response> {
+  const owner = typeof args.owner === "string" ? args.owner.trim() : "";
+  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+  const branch = typeof args.branch === "string" ? args.branch.trim() : "";
+  const explicitBase = typeof args.base === "string" ? args.base.trim() : "";
+  const commitMessage =
+    typeof args.commit_message === "string" ? args.commit_message.trim() : "";
+  const title = typeof args.title === "string" ? args.title.trim() : "";
+  const body = typeof args.body === "string" ? args.body : "";
+  const draft = typeof args.draft === "boolean" ? args.draft : true;
+  const rawFiles = Array.isArray(args.files) ? args.files : [];
+
+  const parsedFiles: Array<{ path: string; content?: string; delete: boolean }> = [];
+  for (const item of rawFiles.slice(0, 30)) {
+    if (!isRecord(item)) continue;
+    const rawPath = typeof item.path === "string" ? item.path.trim().replace(/^\/+/, "") : "";
+    const isDelete = item.delete === true;
+    const content = typeof item.content === "string" ? item.content : undefined;
+    if (!rawPath || (!isDelete && content === undefined)) {
+      return toolJsonResult(
+        rpcId,
+        "Each entry in files must have a non-empty path and either content (string) or delete=true.",
+        true,
+      );
+    }
+    parsedFiles.push({ path: rawPath, content, delete: isDelete });
+  }
+
+  if (!owner || !repo || !branch || !commitMessage || !title || parsedFiles.length === 0) {
+    return toolJsonResult(
+      rpcId,
+      "commit_and_open_pr requires non-empty owner, repo, branch, commit_message, title, and files (1..30).",
+      true,
+    );
+  }
+
+  const ghHeaders = {
+    authorization: `Bearer ${env.GITHUB_PAT}`,
+    accept: "application/vnd.github+json",
+    "content-type": "application/json",
+    "user-agent": "gemini-github-mcp-proxy",
+  };
+  const repoBase = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+
+  try {
+    let baseBranch = explicitBase;
+    if (!baseBranch) {
+      const repoRes = await fetch(repoBase, { headers: ghHeaders });
+      if (!repoRes.ok) {
+        const err = await readGitHubErrorDetail(repoRes);
+        return toolJsonResult(
+          rpcId,
+          `Failed to resolve default_branch for ${owner}/${repo} (${err}).`,
+          true,
+        );
+      }
+      const repoData = (await repoRes.json()) as { default_branch?: string };
+      baseBranch = repoData.default_branch?.trim() || "main";
+    }
+
+    if (branch === baseBranch) {
+      return toolJsonResult(
+        rpcId,
+        `Refusing to open PR from base branch "${baseBranch}" onto itself. Specify a distinct feature/fix branch name.`,
+        true,
+      );
+    }
+
+    // Step B: Resolve head branch commit SHA, or fall back to base branch SHA
+    const encodedBranch = encodeBranchPath(branch);
+    let parentCommitSha = "";
+    let branchExisted = false;
+
+    const headRefRes = await fetch(`${repoBase}/git/ref/heads/${encodedBranch}`, {
+      headers: ghHeaders,
+    });
+    if (headRefRes.ok) {
+      const headRef = (await headRefRes.json()) as { object?: { sha?: string } };
+      parentCommitSha = headRef.object?.sha ?? "";
+      branchExisted = true;
+    } else if (headRefRes.status === 404) {
+      await headRefRes.body?.cancel();
+      const baseRefRes = await fetch(
+        `${repoBase}/git/ref/heads/${encodeBranchPath(baseBranch)}`,
+        { headers: ghHeaders },
+      );
+      if (!baseRefRes.ok) {
+        const err = await readGitHubErrorDetail(baseRefRes);
+        return toolJsonResult(
+          rpcId,
+          `Failed to read base branch "${baseBranch}" ref (${err}). Ensure GITHUB_PAT has Contents: Read and write.`,
+          true,
+        );
+      }
+      const baseRef = (await baseRefRes.json()) as { object?: { sha?: string } };
+      parentCommitSha = baseRef.object?.sha ?? "";
+    } else {
+      const err = await readGitHubErrorDetail(headRefRes);
+      return toolJsonResult(
+        rpcId,
+        `Failed to inspect branch "${branch}" (${err}). Ensure GITHUB_PAT has Contents: Read and write.`,
+        true,
+      );
+    }
+
+    if (!parentCommitSha) {
+      return toolJsonResult(rpcId, "Could not resolve parent commit SHA.", true);
+    }
+
+    // Step C: Resolve base tree SHA from parent commit
+    const commitRes = await fetch(
+      `${repoBase}/git/commits/${encodeURIComponent(parentCommitSha)}`,
+      { headers: ghHeaders },
+    );
+    if (!commitRes.ok) {
+      const err = await readGitHubErrorDetail(commitRes);
+      return toolJsonResult(rpcId, `Failed to read parent commit (${err}).`, true);
+    }
+    const parentCommit = (await commitRes.json()) as { tree?: { sha?: string } };
+    const baseTreeSha = parentCommit.tree?.sha ?? "";
+    if (!baseTreeSha) {
+      return toolJsonResult(rpcId, "Could not resolve base tree SHA.", true);
+    }
+
+    // Step D: Create single atomic Git tree
+    const treeEntries = parsedFiles.map((file) =>
+      file.delete
+        ? { path: file.path, mode: "100644", type: "blob", sha: null }
+        : { path: file.path, mode: "100644", type: "blob", content: file.content },
+    );
+    const treeRes = await fetch(`${repoBase}/git/trees`, {
+      method: "POST",
+      headers: ghHeaders,
+      body: JSON.stringify({ base_tree: baseTreeSha, tree: treeEntries }),
+    });
+    if (!treeRes.ok) {
+      const err = await readGitHubErrorDetail(treeRes);
+      return toolJsonResult(
+        rpcId,
+        `Failed to create Git tree (${err}). Ensure GITHUB_PAT has Contents: Read and write.`,
+        true,
+      );
+    }
+    const newTree = (await treeRes.json()) as { sha?: string };
+    const newTreeSha = newTree.sha ?? "";
+
+    // Step E: Create commit
+    const newCommitRes = await fetch(`${repoBase}/git/commits`, {
+      method: "POST",
+      headers: ghHeaders,
+      body: JSON.stringify({
+        message: commitMessage,
+        tree: newTreeSha,
+        parents: [parentCommitSha],
+      }),
+    });
+    if (!newCommitRes.ok) {
+      const err = await readGitHubErrorDetail(newCommitRes);
+      return toolJsonResult(
+        rpcId,
+        `Failed to create commit (${err}). Ensure GITHUB_PAT has Contents: Read and write.`,
+        true,
+      );
+    }
+    const newCommit = (await newCommitRes.json()) as { sha?: string };
+    const newCommitSha = newCommit.sha ?? "";
+
+    // Step F: Create or advance branch ref
+    const refRes = branchExisted
+      ? await fetch(`${repoBase}/git/refs/heads/${encodedBranch}`, {
+          method: "PATCH",
+          headers: ghHeaders,
+          body: JSON.stringify({ sha: newCommitSha, force: false }),
+        })
+      : await fetch(`${repoBase}/git/refs`, {
+          method: "POST",
+          headers: ghHeaders,
+          body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: newCommitSha }),
+        });
+    if (!refRes.ok) {
+      const err = await readGitHubErrorDetail(refRes);
+      return toolJsonResult(
+        rpcId,
+        `Failed to ${branchExisted ? "update" : "create"} branch "${branch}" (${err}). Ensure GITHUB_PAT has Contents: Read and write.`,
+        true,
+      );
+    }
+    await refRes.body?.cancel();
+
+    // Step G: Reuse existing open PR or create a new PR
+    const existingPrQuery = new URLSearchParams({
+      state: "open",
+      head: `${owner}:${branch}`,
+      base: baseBranch,
+      per_page: "1",
+    });
+    const listPrRes = await fetch(
+      `${repoBase}/pulls?${existingPrQuery.toString()}`,
+      { headers: ghHeaders },
+    );
+    let existingPr: Record<string, unknown> | undefined;
+    if (listPrRes.ok) {
+      const listData = (await listPrRes.json()) as Array<Record<string, unknown>>;
+      existingPr = Array.isArray(listData) ? listData[0] : undefined;
+    } else {
+      await listPrRes.body?.cancel();
+    }
+
+    if (existingPr && typeof existingPr.number === "number") {
+      const summary = [
+        `Status: updated_existing_pr`,
+        `PR: #${existingPr.number} (${String(existingPr.html_url ?? "")})`,
+        `Branch: ${branch} -> ${baseBranch}`,
+        `Commit: ${newCommitSha}`,
+        `Files committed: ${parsedFiles.map((f) => `${f.delete ? "[deleted] " : ""}${f.path}`).join(", ")}`,
+      ].join("\n");
+      return toolJsonResult(
+        rpcId,
+        truncateToolOutputText(summary, maxOutputChars),
+        false,
+      );
+    }
+
+    const createPrRes = await fetch(`${repoBase}/pulls`, {
+      method: "POST",
+      headers: ghHeaders,
+      body: JSON.stringify({
+        title,
+        head: branch,
+        base: baseBranch,
+        body,
+        draft,
+      }),
+    });
+    if (!createPrRes.ok) {
+      const err = await readGitHubErrorDetail(createPrRes);
+      return toolJsonResult(
+        rpcId,
+        `Committed ${newCommitSha} to "${branch}", but failed to open PR (${err}). Ensure GITHUB_PAT has Pull requests: Read and write.`,
+        true,
+      );
+    }
+    const createdPr = (await createPrRes.json()) as Record<string, unknown>;
+    const summary = [
+      `Status: created_pr`,
+      `PR: #${String(createdPr.number ?? "")} (${String(createdPr.html_url ?? "")})`,
+      `Draft: ${String(Boolean(createdPr.draft))}`,
+      `Branch: ${branch} -> ${baseBranch}`,
+      `Commit: ${newCommitSha}`,
+      `Files committed: ${parsedFiles.map((f) => `${f.delete ? "[deleted] " : ""}${f.path}`).join(", ")}`,
+    ].join("\n");
+    return toolJsonResult(
+      rpcId,
+      truncateToolOutputText(summary, maxOutputChars),
+      false,
+    );
+  } catch (error) {
+    return toolJsonResult(
+      rpcId,
+      `Error in commit_and_open_pr: ${error instanceof Error ? error.message : String(error)}`,
+      true,
+    );
+  }
+}
+
+function handlePromptsList(rpcId: string | number | null | undefined): Response {
+  return json(
+    {
+      jsonrpc: "2.0",
+      id: rpcId ?? null,
+      result: {
+        prompts: MCP_AUTOMATION_PROMPTS.map(({ name, description, arguments: args }) => ({
+          name,
+          description,
+          arguments: args,
+        })),
+      },
+    },
+    { headers: CORS_HEADERS },
+  );
+}
+
+function handlePromptsGet(
+  rpcId: string | number | null | undefined,
+  params: Record<string, unknown>,
+): Response {
+  const promptName = typeof params.name === "string" ? params.name : "";
+  const prompt = MCP_AUTOMATION_PROMPTS.find((item) => item.name === promptName);
+  if (!prompt) {
+    return json(
+      {
+        jsonrpc: "2.0",
+        id: rpcId ?? null,
+        error: { code: -32602, message: `Unknown prompt: ${promptName}` },
+      },
+      { headers: CORS_HEADERS },
+    );
+  }
+  const rawArgs = isRecord(params.arguments) ? params.arguments : {};
+  const args = Object.fromEntries(
+    Object.entries(rawArgs).map(([k, v]) => [k, String(v ?? "")]),
+  );
+  return json(
+    {
+      jsonrpc: "2.0",
+      id: rpcId ?? null,
+      result: {
+        description: prompt.description,
+        messages: [
+          {
+            role: "user",
+            content: {
+              type: "text",
+              text: prompt.buildText(args),
+            },
+          },
+        ],
+      },
+    },
+    { headers: CORS_HEADERS },
+  );
+}
+
+async function reinitializeUpstreamSession(
+  upstreamUrl: string,
+  baseHeaders: Headers,
+): Promise<string | null> {
+  const initHeaders = new Headers(baseHeaders);
+  initHeaders.delete("mcp-session-id");
+  initHeaders.set("content-type", "application/json");
+  initHeaders.set("accept", "application/json, text/event-stream");
+  try {
+    const res = await fetch(upstreamUrl, {
+      method: "POST",
+      headers: initHeaders,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "proxy-reinit",
+        method: "initialize",
+        params: {
+          protocolVersion:
+            baseHeaders.get("mcp-protocol-version") || "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "gemini-github-mcp-proxy", version: "2.2.0" },
+        },
+      }),
+      redirect: "manual",
+    });
+    const newSessionId = res.ok ? res.headers.get("mcp-session-id") : null;
+    await res.body?.cancel();
+    if (!newSessionId) return null;
+
+    // Complete MCP handshake best-effort so upstream accepts subsequent tools/call
+    const notifHeaders = new Headers(initHeaders);
+    notifHeaders.set("mcp-session-id", newSessionId);
+    const notifRes = await fetch(upstreamUrl, {
+      method: "POST",
+      headers: notifHeaders,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notifications/initialized",
+      }),
+      redirect: "manual",
+    }).catch(() => null);
+    await notifRes?.body?.cancel();
+
+    return newSessionId;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchUpstreamWithResilience(
+  upstreamUrl: string,
+  method: string,
+  upstreamHeaders: Headers,
+  rawBody: string | ArrayBuffer | undefined,
+  rpcMethod: string | undefined,
+): Promise<{ response: Response; refreshedSessionId: string | null }> {
+  const doFetch = async (headers: Headers): Promise<Response> => {
+    try {
+      return await fetch(upstreamUrl, {
+        method,
+        headers,
+        body: rawBody,
+        redirect: "manual",
+      });
+    } catch {
+      return await fetch(upstreamUrl, {
+        method,
+        headers,
+        body: rawBody,
+        redirect: "manual",
+      });
+    }
+  };
+
+  let upstream = await doFetch(upstreamHeaders);
+  let refreshedSessionId: string | null = null;
+
+  if (
+    upstream.status === 404 &&
+    upstreamHeaders.has("mcp-session-id") &&
+    rpcMethod !== "initialize"
+  ) {
+    const newSessionId = await reinitializeUpstreamSession(
+      upstreamUrl,
+      upstreamHeaders,
+    );
+    if (newSessionId) {
+      await upstream.body?.cancel();
+      refreshedSessionId = newSessionId;
+      const retryHeaders = new Headers(upstreamHeaders);
+      retryHeaders.set("mcp-session-id", newSessionId);
+      upstream = await doFetch(retryHeaders);
+    }
+  }
+
+  if (upstream.status === 429) {
+    const retryAfterSec = Number.parseFloat(
+      upstream.headers.get("retry-after") ?? "",
+    );
+    if (Number.isFinite(retryAfterSec) && retryAfterSec > 0 && retryAfterSec <= 3) {
+      await upstream.body?.cancel();
+      await new Promise((resolve) => setTimeout(resolve, retryAfterSec * 1000));
+      const retryHeaders = new Headers(upstreamHeaders);
+      if (refreshedSessionId) {
+        retryHeaders.set("mcp-session-id", refreshedSessionId);
+      }
+      upstream = await doFetch(retryHeaders);
+    }
+  }
+
+  if (
+    upstream.status === 502 ||
+    upstream.status === 503 ||
+    upstream.status === 504
+  ) {
+    await upstream.body?.cancel();
+    const retryHeaders = new Headers(upstreamHeaders);
+    if (refreshedSessionId) {
+      retryHeaders.set("mcp-session-id", refreshedSessionId);
+    }
+    upstream = await doFetch(retryHeaders);
+  }
+
+  return { response: upstream, refreshedSessionId };
+}
+
 async function proxyMcp(
   request: Request,
   env: Env,
@@ -907,6 +2605,120 @@ async function proxyMcp(
     );
   }
 
+  const isReadonly = Boolean(profile.readonly || isTruthyFlag(env.UPSTREAM_READONLY));
+  const normalizeOptions: NormalizeMcpOptions = {
+    annotationMode: resolveAnnotationMode(profile, env),
+    maxOutputChars: resolveMaxOutputChars(env),
+    readonly: isReadonly,
+  };
+
+  const reqContentType = request.headers.get("content-type")?.toLowerCase() ?? "";
+  let rawBody: string | ArrayBuffer | undefined;
+  let rpcRequest: JsonRpcRequest | null = null;
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    if (reqContentType.includes("application/json")) {
+      const textBody = await request.text();
+      rawBody = textBody;
+      rpcRequest = parseJsonRpcRequest(textBody);
+    } else {
+      rawBody = await request.arrayBuffer();
+    }
+  }
+
+  if (rpcRequest?.method === "prompts/list") {
+    return handlePromptsList(rpcRequest.id);
+  }
+  if (rpcRequest?.method === "prompts/get" && isRecord(rpcRequest.params)) {
+    return handlePromptsGet(rpcRequest.id, rpcRequest.params);
+  }
+
+  if (
+    rpcRequest?.method === "tools/call" &&
+    isRecord(rpcRequest.params) &&
+    rpcRequest.params.name === BATCH_GET_FILES_TOOL.name
+  ) {
+    const args = isRecord(rpcRequest.params.arguments)
+      ? rpcRequest.params.arguments
+      : {};
+    return handleBatchGetFiles(
+      env,
+      rpcRequest.id,
+      args,
+      normalizeOptions.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
+    );
+  }
+
+  if (
+    rpcRequest?.method === "tools/call" &&
+    isRecord(rpcRequest.params) &&
+    rpcRequest.params.name === GET_FAILED_CI_SUMMARY_TOOL.name
+  ) {
+    const args = isRecord(rpcRequest.params.arguments)
+      ? rpcRequest.params.arguments
+      : {};
+    return handleGetFailedCiSummary(
+      env,
+      rpcRequest.id,
+      args,
+      normalizeOptions.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
+    );
+  }
+
+  if (
+    rpcRequest?.method === "tools/call" &&
+    isRecord(rpcRequest.params) &&
+    rpcRequest.params.name === GET_PR_FULL_CONTEXT_TOOL.name
+  ) {
+    const args = isRecord(rpcRequest.params.arguments)
+      ? rpcRequest.params.arguments
+      : {};
+    return handleGetPrFullContext(
+      env,
+      rpcRequest.id,
+      args,
+      normalizeOptions.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
+    );
+  }
+
+  if (
+    rpcRequest?.method === "tools/call" &&
+    isRecord(rpcRequest.params) &&
+    rpcRequest.params.name === REPO_OVERVIEW_TOOL.name
+  ) {
+    const args = isRecord(rpcRequest.params.arguments)
+      ? rpcRequest.params.arguments
+      : {};
+    return handleRepoOverview(
+      env,
+      rpcRequest.id,
+      args,
+      normalizeOptions.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
+    );
+  }
+
+  if (
+    rpcRequest?.method === "tools/call" &&
+    isRecord(rpcRequest.params) &&
+    rpcRequest.params.name === COMMIT_AND_OPEN_PR_TOOL.name
+  ) {
+    if (isReadonly) {
+      return toolJsonResult(
+        rpcRequest.id,
+        "commit_and_open_pr is disabled on readonly MCP profiles.",
+        true,
+      );
+    }
+    const args = isRecord(rpcRequest.params.arguments)
+      ? rpcRequest.params.arguments
+      : {};
+    return handleCommitAndOpenPr(
+      env,
+      rpcRequest.id,
+      args,
+      normalizeOptions.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
+    );
+  }
+
   const upstreamUrl = env.UPSTREAM_MCP_URL || DEFAULT_UPSTREAM_MCP_URL;
   const upstreamHeaders = new Headers({ authorization: `Bearer ${env.GITHUB_PAT}` });
   const effectiveToolsets = profile.toolsets ?? env.UPSTREAM_TOOLSETS?.trim();
@@ -929,15 +2741,51 @@ async function proxyMcp(
     upstreamHeaders.set("accept", "application/json, text/event-stream");
   }
 
-  const upstream = await fetch(upstreamUrl, {
-    method: request.method,
-    headers: upstreamHeaders,
-    body:
-      request.method === "GET" || request.method === "HEAD"
-        ? undefined
-        : await request.arrayBuffer(),
-    redirect: "manual",
-  });
+  const { response: upstream, refreshedSessionId } =
+    await fetchUpstreamWithResilience(
+      upstreamUrl,
+      request.method,
+      upstreamHeaders,
+      rawBody,
+      rpcRequest?.method,
+    );
+
+  // Never leak upstream HTTP 401 back to Gemini App, otherwise Gemini treats it
+  // as Proxy OAuth token expiration and interrupts the user with a reconnect prompt.
+  if (
+    upstream.status === 401 ||
+    (upstream.status === 403 && upstream.headers.has("www-authenticate"))
+  ) {
+    await upstream.body?.cancel();
+    const detail = `Upstream GitHub MCP authentication error (HTTP ${upstream.status}). Check GITHUB_PAT validity or scopes; your Gemini OAuth session remains valid.`;
+    if (rpcRequest && rpcRequest.id !== undefined) {
+      return json(
+        {
+          jsonrpc: "2.0",
+          id: rpcRequest.id,
+          result: {
+            isError: true,
+            content: [{ type: "text", text: detail }],
+          },
+        },
+        { headers: CORS_HEADERS },
+      );
+    }
+    return json(
+      { error: "upstream_auth_error", error_description: detail },
+      { status: 502, headers: CORS_HEADERS },
+    );
+  }
+
+  if (
+    rpcRequest?.method?.startsWith("notifications/") &&
+    rpcRequest.id === undefined &&
+    !upstream.ok
+  ) {
+    await upstream.body?.cancel();
+    return new Response(null, { status: 202, headers: CORS_HEADERS });
+  }
+
   const headers = new Headers(CORS_HEADERS);
   for (const name of [
     "content-type",
@@ -948,13 +2796,16 @@ async function proxyMcp(
     const value = upstream.headers.get(name);
     if (value) headers.set(name, value);
   }
+  if (refreshedSessionId && !headers.has("mcp-session-id")) {
+    headers.set("mcp-session-id", refreshedSessionId);
+  }
 
   const contentType = upstream.headers.get("content-type")?.toLowerCase() ?? "";
   let body: BodyInit | null = upstream.body;
   if (upstream.body && contentType.includes("application/json")) {
-    body = normalizeGitHubMcpJson(await upstream.text());
+    body = normalizeGitHubMcpJson(await upstream.text(), normalizeOptions);
   } else if (upstream.body && contentType.includes("text/event-stream")) {
-    body = normalizeSseStream(upstream.body);
+    body = normalizeSseStream(upstream.body, normalizeOptions);
   }
 
   return new Response(body, {
@@ -973,7 +2824,14 @@ export default {
           status:
             env.GITHUB_PAT && env.ADMIN_PIN && env.SIGNING_SECRET ? "ok" : "error",
           service: "gemini-github-mcp-proxy",
-          profiles: ["/mcp", "/mcp/all", "/mcp/readonly"],
+          profiles: [
+            "/mcp",
+            "/mcp/all",
+            "/mcp/dev",
+            "/mcp/ci",
+            "/mcp/auto",
+            "/mcp/readonly",
+          ],
           ...(env.UPSTREAM_TOOLSETS?.trim()
             ? { toolsets: env.UPSTREAM_TOOLSETS.trim() }
             : {}),

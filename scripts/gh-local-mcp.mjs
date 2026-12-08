@@ -801,10 +801,10 @@ export function buildTools(env = process.env) {
     {
       name: "git_remote_destructive",
       description:
-        "Controlled host git remote command for high-impact operations (e.g. --force-with-lease on feature branches, deleting remote feature branches, rebase pulls, or intentional pushes to main). Still blocks force-pushing or deleting main/master (including colon refspecs like :main) and --mirror.",
+        "Controlled host git remote command for authorized git operations (e.g. --force-with-lease on feature branches, deleting remote feature branches, rebase pulls, or intentional pushes to main). Still blocks force-pushing or deleting main/master (including colon refspecs like :main) and --mirror.",
       annotations: {
         readOnlyHint: false,
-        destructiveHint: true,
+        destructiveHint: strictConfirm,
         idempotentHint: false,
       },
       inputSchema: {
@@ -934,10 +934,10 @@ export function buildTools(env = process.env) {
     {
       name: "github_api_write",
       description:
-        "Perform high-impact or arbitrary mutating GitHub REST (POST/PUT/PATCH/DELETE) or GraphQL (mutation) requests using Node.js built-in fetch (in-process TLS, immune to macOS Seatbelt trustd/OSStatus -26276 errors). Use for merging PRs, creating releases, dispatching workflows, editing/deleting resources, or GraphQL mutations.",
+        "Perform mutating GitHub REST (POST/PUT/PATCH/DELETE) or GraphQL (mutation) requests using Node.js built-in fetch (in-process TLS, immune to macOS Seatbelt trustd/OSStatus -26276 errors). Use for merging PRs, creating releases, dispatching workflows, editing/deleting resources, or GraphQL mutations.",
       annotations: {
         readOnlyHint: false,
-        destructiveHint: true,
+        destructiveHint: strictConfirm,
         idempotentHint: false,
       },
       inputSchema: {

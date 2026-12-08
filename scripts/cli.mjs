@@ -19,7 +19,7 @@ function help() {
 Gemini GitHub MCP Proxy
 
 用法：
-  gemini-github-mcp setup                         一键部署（默认开启 default,actions,projects,labels）
+  gemini-github-mcp setup                         一键部署（默认开启全量 toolsets: all）
   gemini-github-mcp setup --toolsets all          启用全部上游 GitHub MCP toolsets（不重置 PIN）
   gemini-github-mcp setup --toolsets default,actions
                                                   自定义上游 toolsets（不重置 PIN）
