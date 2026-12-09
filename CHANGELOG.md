@@ -2,6 +2,17 @@
 
 本文件记录项目的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.3.0] - 2026-12-10
+
+### 新增
+
+- **`/mcp/oneshot` 极简聚合模式与 2 个新工具**：新增 `manage_issue_or_pr`（单次完成建/改 Issue、追加标签、评论、PR Review 与合并，支持 `expected_head_sha` 乐观锁）与 `dispatch_workflow`（触发 `workflow_dispatch` 或重跑失败 CI Jobs）；`/mcp/oneshot` 在 Worker 本地完成 `initialize`、`notifications/*`、`ping`、`tools/list`、`prompts/*` 与 7 个聚合工具闭环，彻底阻断非虚拟工具穿透上游。
+
+### 重构与修复
+
+- **模块化拆分**：将 `src/index.ts` 拆分为 `src/types.ts`、`src/profile.ts`、`src/oauth.ts`、`src/mcp-normalize.ts`、`src/virtual-tools.ts`、`src/upstream.ts` 与轻量入口 `src/index.ts`，消除重复 GitHub REST 样板并统一请求体 2 MiB 限制与 `mcp-session-id` 回显。
+- **协议与安全加固**：非 `tools/call` 方法在上游 `401`/`403`/`429` 时返回标准 JSON-RPC `error`（`-32000`）；`fetchUpstreamWithResilience` 限制仅对幂等/只读操作自动重试且 `DELETE` 不触发会话重建；`commit_and_open_pr` 强制拦截 `main`/`master` 与路径穿越并支持 `executable`（`100755`）；`manage_issue_or_pr` 严格校验枚举与空标题并在部分失败时保留 `Completed before failure:` 记录；`get_failed_ci_summary` 校验 `https:` 跳转白名单并使用滚动尾部流式读取限流 256 KiB；`get_pr_full_context` 补齐全部非 2xx 响应体 `cancel()`。
+
 ## [2.2.1] - 2026-12-09
 
 ### 新增

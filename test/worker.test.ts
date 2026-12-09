@@ -1668,11 +1668,599 @@ describe("Gemini GitHub MCP proxy", () => {
       });
       expect(fetchCount).toBe(2);
       expect(res.status).toBe(200);
-      const payload = (await res.json()) as {
+      const listErrPayload = (await res.json()) as {
+        error: { code: number; message: string };
+      };
+      expect(listErrPayload.error.code).toBe(-32000);
+      expect(listErrPayload.error.message).toContain("HTTP 429");
+
+      // Non-idempotent write tools/call must NOT retry on 429 and returns CallToolResult isError: true
+      fetchCount = 0;
+      const writeRes = await call("/mcp", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 81,
+          method: "tools/call",
+          params: { name: "push_files", arguments: {} },
+        }),
+      });
+      expect(fetchCount).toBe(1);
+      const writePayload = (await writeRes.json()) as {
         result: { isError: boolean; content: Array<{ text: string }> };
       };
-      expect(payload.result.isError).toBe(true);
-      expect(payload.result.content[0].text).toContain("HTTP 429");
+      expect(writePayload.result.isError).toBe(true);
+      expect(writePayload.result.content[0].text).toContain("HTTP 429");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("serves compact /mcp/oneshot tools/list locally and runs manage_issue_or_pr + dispatch_workflow", async () => {
+    expect(parseMcpProfile("/mcp/oneshot")).toEqual({
+      resourcePath: "/mcp/oneshot",
+      overrideTools: true,
+      oneshot: true,
+    });
+    expect(parseMcpProfile("/mcp/oneshot/readonly")).toEqual({
+      resourcePath: "/mcp/oneshot/readonly",
+      overrideTools: true,
+      oneshot: true,
+      readonly: true,
+    });
+
+    const { clientId, clientSecret } = await registerClient();
+    const verifier = "verifier-oneshot-profile-abcdefghijklmnopqrstuvwxyz";
+    const code = await authorizeCode(clientId, verifier);
+    const tokenRes = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        client_id: clientId,
+        client_secret: clientSecret,
+        code_verifier: verifier,
+      }),
+    });
+    const { access_token: accessToken } = (await tokenRes.json()) as {
+      access_token: string;
+    };
+
+    const initRes = await call("/mcp/oneshot", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 88,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26" },
+      }),
+    });
+    expect(initRes.status).toBe(200);
+    const oneshotSessionId = initRes.headers.get("mcp-session-id");
+    expect(oneshotSessionId).toMatch(/^oneshot-/);
+
+    const notifRes = await call("/mcp/oneshot", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json",
+        "mcp-session-id": oneshotSessionId!,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    expect(notifRes.status).toBe(202);
+
+    const pingRes = await call("/mcp/oneshot", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json",
+        "mcp-session-id": oneshotSessionId!,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 89, method: "ping" }),
+    });
+    expect(pingRes.status).toBe(200);
+    expect(pingRes.headers.get("mcp-session-id")).toBe(oneshotSessionId);
+
+    const oneshotListRes = await call("/mcp/oneshot", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json",
+        "mcp-session-id": oneshotSessionId!,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 90, method: "tools/list" }),
+    });
+    expect(oneshotListRes.status).toBe(200);
+    expect(oneshotListRes.headers.get("mcp-session-id")).toBe(oneshotSessionId);
+    const oneshotList = (await oneshotListRes.json()) as {
+      result: { tools: Array<{ name: string }> };
+    };
+    expect(oneshotList.result.tools.map((t) => t.name)).toEqual([
+      "batch_get_file_contents",
+      "get_failed_ci_summary",
+      "get_pr_full_context",
+      "repo_overview",
+      "commit_and_open_pr",
+      "manage_issue_or_pr",
+      "dispatch_workflow",
+    ]);
+
+    const oneshotRoRes = await call("/mcp/oneshot/readonly", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 91, method: "tools/list" }),
+    });
+    const oneshotRo = (await oneshotRoRes.json()) as {
+      result: { tools: Array<{ name: string }> };
+    };
+    expect(oneshotRo.result.tools.map((t) => t.name)).toEqual([
+      "batch_get_file_contents",
+      "get_failed_ci_summary",
+      "get_pr_full_context",
+      "repo_overview",
+    ]);
+
+    let patchedPrBody = false;
+    let dispatchedRef = "";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/issues") && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({ number: 77, html_url: "https://github.com/hrygo/demo/issues/77" }),
+            { status: 201 },
+          );
+        }
+        if (url.endsWith("/issues/77") && init?.method === "PATCH") {
+          patchedPrBody = true;
+          return new Response(JSON.stringify({ html_url: "https://github.com/hrygo/demo/pull/77" }), { status: 200 });
+        }
+        if (url.endsWith("/issues/77/labels") && init?.method === "POST") {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (url.endsWith("/issues/77/comments") && init?.method === "POST") {
+          return new Response(JSON.stringify({ id: 1 }), { status: 201 });
+        }
+        if (url.endsWith("/pulls/77/reviews") && init?.method === "POST") {
+          return new Response(JSON.stringify({ id: 2 }), { status: 200 });
+        }
+        if (url.endsWith("/pulls/77/merge") && init?.method === "PUT") {
+          return new Response(JSON.stringify({ merged: true }), { status: 200 });
+        }
+        if (url.endsWith("/repos/hrygo/demo")) {
+          return new Response(JSON.stringify({ default_branch: "master" }), { status: 200 });
+        }
+        if (url.includes("/actions/workflows/ci.yml/dispatches") && init?.method === "POST") {
+          const parsed = typeof init.body === "string" ? JSON.parse(init.body) : {};
+          dispatchedRef = parsed.ref ?? "";
+          return new Response(null, { status: 204 });
+        }
+        if (url.includes("/actions/runs/555/rerun-failed-jobs") && init?.method === "POST") {
+          return new Response(null, { status: 201 });
+        }
+        return new Response(`Unexpected ${url}`, { status: 500 });
+      }),
+    );
+
+    try {
+      const manageRes = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 92,
+          method: "tools/call",
+          params: {
+            name: "manage_issue_or_pr",
+            arguments: {
+              owner: "hrygo",
+              repo: "demo",
+              title: "Auto task",
+              labels: ["automation"],
+              comment: "Kicking off",
+            },
+          },
+        }),
+      });
+      const manageBody = (await manageRes.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      expect(manageBody.result.isError).toBe(false);
+      expect(manageBody.result.content[0].text).toContain("Created Issue #77");
+      expect(manageBody.result.content[0].text).toContain("Posted comment on #77");
+
+      // Review + additive label + merge must NOT PATCH the PR body
+      const reviewMergeRes = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 920,
+          method: "tools/call",
+          params: {
+            name: "manage_issue_or_pr",
+            arguments: {
+              owner: "hrygo",
+              repo: "demo",
+              number: 77,
+              labels: ["approved"],
+              review_event: "APPROVE",
+              review_body: "Ship it",
+              merge_method: "squash",
+            },
+          },
+        }),
+      });
+      const reviewMergeBody = (await reviewMergeRes.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      expect(reviewMergeBody.result.isError).toBe(false);
+      expect(patchedPrBody).toBe(false);
+      expect(reviewMergeBody.result.content[0].text).toContain("Added labels [approved]");
+      expect(reviewMergeBody.result.content[0].text).toContain("Submitted PR review (APPROVE)");
+      expect(reviewMergeBody.result.content[0].text).toContain("Merged PR #77 via squash");
+
+      // Dispatch without ref resolves repo default_branch ("master")
+      const dispatchRes = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 93,
+          method: "tools/call",
+          params: {
+            name: "dispatch_workflow",
+            arguments: { owner: "hrygo", repo: "demo", workflow_id: "ci.yml" },
+          },
+        }),
+      });
+      const dispatchBody = (await dispatchRes.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      expect(dispatchBody.result.isError).toBe(false);
+      expect(dispatchedRef).toBe("master");
+      expect(dispatchBody.result.content[0].text).toContain('Dispatched workflow "ci.yml" on ref "master"');
+
+      // Rerun failed jobs
+      const rerunRes = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 94,
+          method: "tools/call",
+          params: {
+            name: "dispatch_workflow",
+            arguments: { owner: "hrygo", repo: "demo", rerun_run_id: 555 },
+          },
+        }),
+      });
+      const rerunBody = (await rerunRes.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      expect(rerunBody.result.isError).toBe(false);
+      expect(rerunBody.result.content[0].text).toContain("run #555");
+
+      // Readonly blocks manage_issue_or_pr and dispatch_workflow
+      const roManage = await call("/mcp/oneshot/readonly", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 95,
+          method: "tools/call",
+          params: { name: "manage_issue_or_pr", arguments: { owner: "hrygo", repo: "demo", title: "x" } },
+        }),
+      });
+      expect(((await roManage.json()) as { result: { isError: boolean } }).result.isError).toBe(true);
+
+      const roDispatch = await call("/mcp/oneshot/readonly", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 96,
+          method: "tools/call",
+          params: { name: "dispatch_workflow", arguments: { owner: "hrygo", repo: "demo", workflow_id: "ci.yml" } },
+        }),
+      });
+      expect(((await roDispatch.json()) as { result: { isError: boolean } }).result.isError).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("enforces full local isolation on /mcp/oneshot and guards edge cases across tools", async () => {
+    const { clientId, clientSecret } = await registerClient();
+    const verifier = "verifier-egm-hardening-abcdefghijklmnopqrstuvwxyz";
+    const code = await authorizeCode(clientId, verifier);
+    const tokenRes = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        client_id: clientId,
+        client_secret: clientSecret,
+        code_verifier: verifier,
+      }),
+    });
+    const { access_token: accessToken } = (await tokenRes.json()) as {
+      access_token: string;
+    };
+
+    let upstreamFetchCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        upstreamFetchCount += 1;
+        if (url.includes("/actions/runs?")) {
+          return new Response(
+            JSON.stringify({ workflow_runs: [{ id: 301, name: "CI", run_number: 1 }] }),
+            { status: 200 },
+          );
+        }
+        if (url.includes("/actions/runs/301/jobs")) {
+          return new Response(
+            JSON.stringify({ jobs: [{ id: 302, name: "test", conclusion: "failure", steps: [] }] }),
+            { status: 200 },
+          );
+        }
+        if (url.includes("/actions/jobs/302/logs")) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://evil.example/steal-log" },
+          });
+        }
+        if (url.endsWith("/issues") && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({ number: 88, html_url: "https://github.com/hrygo/demo/issues/88" }),
+            { status: 201 },
+          );
+        }
+        if (url.endsWith("/issues/88/comments") && init?.method === "POST") {
+          return new Response(JSON.stringify({ message: "Forbidden" }), { status: 403 });
+        }
+        if (url.endsWith("/repos/hrygo/demo")) {
+          return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+        }
+        if (url.endsWith("/git/ref/heads/feat/exec")) {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (url.endsWith("/git/ref/heads/dev")) {
+          return new Response(JSON.stringify({ object: { sha: "c-dev" } }), { status: 200 });
+        }
+        if (url.endsWith("/git/commits/c-dev")) {
+          return new Response(JSON.stringify({ tree: { sha: "t-dev" } }), { status: 200 });
+        }
+        if (url.endsWith("/git/trees") && init?.method === "POST") {
+          const parsed = JSON.parse(String(init.body)) as { tree: Array<{ mode: string }> };
+          expect(parsed.tree[0]?.mode).toBe("100755");
+          return new Response(JSON.stringify({ sha: "t-new" }), { status: 201 });
+        }
+        if (url.endsWith("/git/commits") && init?.method === "POST") {
+          return new Response(JSON.stringify({ sha: "c-new" }), { status: 201 });
+        }
+        if (url.endsWith("/git/refs") && init?.method === "POST") {
+          return new Response(JSON.stringify({ ref: "refs/heads/feat/exec" }), { status: 201 });
+        }
+        if (url.includes("/pulls?state=open")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (url.endsWith("/pulls") && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({ number: 99, draft: true, html_url: "https://github.com/hrygo/demo/pull/99" }),
+            { status: 201 },
+          );
+        }
+        return new Response("Server Error", { status: 502 });
+      }),
+    );
+
+    try {
+      // 1. /mcp/oneshot GET -> 405, DELETE -> 204, non-virtual tools/call -> -32601, unknown RPC -> -32601 (0 upstream fetches!)
+      const getOneshot = await call("/mcp/oneshot", {
+        method: "GET",
+        headers: { authorization: `Bearer ${accessToken}`, "mcp-session-id": "oneshot-abc" },
+      });
+      expect(getOneshot.status).toBe(405);
+
+      const delOneshot = await call("/mcp/oneshot", {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${accessToken}`, "mcp-session-id": "oneshot-abc" },
+      });
+      expect(delOneshot.status).toBe(204);
+
+      const nonVirtual = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          "content-type": "application/json",
+          "mcp-session-id": "oneshot-abc",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 100,
+          method: "tools/call",
+          params: { name: "delete_repository", arguments: {} },
+        }),
+      });
+      const nonVirtualJson = (await nonVirtual.json()) as { error: { code: number } };
+      expect(nonVirtualJson.error.code).toBe(-32601);
+      expect(nonVirtual.headers.get("mcp-session-id")).toBe("oneshot-abc");
+
+      const unknownRpc = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 101, method: "resources/list" }),
+      });
+      expect(((await unknownRpc.json()) as { error: { code: number } }).error.code).toBe(-32601);
+      expect(upstreamFetchCount).toBe(0);
+
+      // /mcp/oneshot/strict must NOT inject SERVER_AUTO_INSTRUCTIONS
+      const strictInit = await call("/mcp/oneshot/strict", {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 102, method: "initialize" }),
+      });
+      const strictInitJson = (await strictInit.json()) as { result: { instructions?: string } };
+      expect(strictInitJson.result.instructions).toBeUndefined();
+
+      // 2. manage_issue_or_pr invalid enum & partial failure preservation
+      const badEnum = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 103,
+          method: "tools/call",
+          params: { name: "manage_issue_or_pr", arguments: { owner: "hrygo", repo: "demo", number: 88, review_event: "approve" } },
+        }),
+      });
+      expect(((await badEnum.json()) as { result: { isError: boolean } }).result.isError).toBe(true);
+
+      const partialFail = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 104,
+          method: "tools/call",
+          params: { name: "manage_issue_or_pr", arguments: { owner: "hrygo", repo: "demo", title: "New", comment: "fail" } },
+        }),
+      });
+      const partialBody = (await partialFail.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+      expect(partialBody.result.isError).toBe(true);
+      expect(partialBody.result.content[0].text).toContain("Completed before failure:");
+      expect(partialBody.result.content[0].text).toContain("Created Issue #88");
+
+      // 3. commit_and_open_pr protected branch bypass & path traversal & executable bit
+      const protBranch = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 105,
+          method: "tools/call",
+          params: {
+            name: "commit_and_open_pr",
+            arguments: { owner: "hrygo", repo: "demo", branch: "main", base: "dev", commit_message: "x", title: "x", files: [{ path: "a.sh", content: "hi" }] },
+          },
+        }),
+      });
+      expect(((await protBranch.json()) as { result: { isError: boolean } }).result.isError).toBe(true);
+
+      const travPath = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 106,
+          method: "tools/call",
+          params: {
+            name: "commit_and_open_pr",
+            arguments: { owner: "hrygo", repo: "demo", branch: "feat/x", base: "dev", commit_message: "x", title: "x", files: [{ path: "../etc/passwd", content: "x" }] },
+          },
+        }),
+      });
+      expect(((await travPath.json()) as { result: { isError: boolean } }).result.isError).toBe(true);
+
+      const execCommit = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 107,
+          method: "tools/call",
+          params: {
+            name: "commit_and_open_pr",
+            arguments: { owner: "hrygo", repo: "demo", branch: "feat/exec", base: "dev", commit_message: "add script", title: "add script", files: [{ path: "run.sh", content: "#!/bin/sh", executable: true }] },
+          },
+        }),
+      });
+      expect(((await execCommit.json()) as { result: { isError: boolean } }).result.isError).toBe(false);
+
+      // 4. get_failed_ci_summary blocks untrusted redirect hosts
+      const badRedirect = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 108,
+          method: "tools/call",
+          params: { name: "get_failed_ci_summary", arguments: { owner: "hrygo", repo: "demo" } },
+        }),
+      });
+      expect(((await badRedirect.json()) as { result: { content: Array<{ text: string }> } }).result.content[0].text).toContain("Blocked untrusted job log redirect URL");
+
+      // 5. dispatch_workflow repo lookup 404 propagates error
+      const dispatch404 = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 109,
+          method: "tools/call",
+          params: { name: "dispatch_workflow", arguments: { owner: "hrygo", repo: "demo", workflow_id: 123 } },
+        }),
+      });
+      const dispatch404Json = (await dispatch404.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+      expect(dispatch404Json.result.isError).toBe(true);
+      expect(dispatch404Json.result.content[0].text).toContain("HTTP 404");
+
+      // 6. Upstream DELETE 404 must NOT trigger initialize, and write tools/call 502 must NOT retry
+      const prevCount = upstreamFetchCount;
+      const delRes = await call("/mcp", {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${accessToken}`, "mcp-session-id": "stale-s" },
+      });
+      expect(delRes.status).toBe(502);
+      expect(upstreamFetchCount - prevCount).toBe(1);
+
+      const prevCount2 = upstreamFetchCount;
+      const write502 = await call("/mcp", {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 110,
+          method: "tools/call",
+          params: { name: "create_issue", arguments: {} },
+        }),
+      });
+      expect(write502.status).toBe(502);
+      expect(upstreamFetchCount - prevCount2).toBe(1);
     } finally {
       vi.unstubAllGlobals();
     }

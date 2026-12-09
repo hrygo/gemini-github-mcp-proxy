@@ -108,7 +108,7 @@ MCP URL（默认）：https://gemini-github-mcp-proxy.<你的子域>.workers.dev
 MCP URL（全量）：https://gemini-github-mcp-proxy.<你的子域>.workers.dev/mcp/all
 MCP URL（只读）：https://gemini-github-mcp-proxy.<你的子域>.workers.dev/mcp/readonly
 授权 PIN：<只显示一次>
-GitHub MCP Toolsets：default,actions,projects,labels
+GitHub MCP Toolsets：all
 ```
 
 > **先保存 PIN。** 它只显示一次，下一步接入 Gemini 时要用。遗失后运行 `gemini-github-mcp setup --pin-only` 重新生成，现有连接不会失效。
@@ -232,21 +232,25 @@ gemini-github-mcp setup --tools get_file_contents,create_branch,create_or_update
 
 | MCP 路径 | 行为 | 适用场景 |
 | --- | --- | --- |
-| `/mcp` | 按 `setup` 配置的默认 toolsets / readonly / insiders（默认 `auto` 免打扰注解） | 日常主力入口 |
+| `/mcp` | 按 `setup` 与 `wrangler.jsonc` 配置运行（默认 `UPSTREAM_TOOLSETS="all"`、`MCP_ANNOTATION_MODE="unattended"`） | 日常主力入口 |
 | `/mcp/all` | 强制 `X-MCP-Toolsets: all` | 需要全量上游工具（Discussions / Governance / Security 等） |
 | `/mcp/dev` | 精简开发闭环工具集（`default,actions,labels`） | 减少上下文噪音，专注代码修改与 PR |
 | `/mcp/ci` | 精简 CI 排查工具集（`default,actions`） | 专注 Actions 与构建排查 |
+| `/mcp/oneshot` | 仅暴露 7 个强聚合工具（屏蔽 100+ 碎片工具） | **Gemini App 最少弹窗模式**，1~2 次调用完成整个任务 |
 | `/mcp/readonly` | 强制 `X-MCP-Readonly: true` | 代码审查、问题排查（杜绝误写） |
+| `/mcp/auto` | 默认 `auto` 免打扰注解（只读免确认，低风险写操作 `destructiveHint: false`） | 需要区分读写 hint 的常规场景 |
 | `/mcp/unattended` | 对已授权低风险写操作也标注 `readOnlyHint: true` | 在 Gemini App 绕过写工具逐次弹窗，实现全自动闭环（删库仍弹窗） |
 | `/mcp/strict` | 强制 `destructiveHint: true` 于所有写操作 | 需要对每次写入弹窗确认的高谨慎场景 |
-| `/mcp/x/<toolset>` | 仅开启单个上游 toolset（可追加 `/readonly`、`/unattended`、`/strict`） | 极简上下文专项入口（如 `/mcp/x/actions/readonly`） |
+| `/mcp/x/<toolset>` | 仅开启单个上游 toolset（可追加 `/readonly`、`/insiders`、`/auto`、`/unattended`、`/strict`） | 极简上下文专项入口（如 `/mcp/x/actions/readonly`） |
 
-Worker 端还内置 5 个零干扰聚合工具与 3 个自动化工作流 Prompt（`auto_issue_to_pr`、`auto_fix_ci`、`auto_pr_review`），把多步调用压成单次操作：
+Worker 端还内置 7 个零干扰聚合工具与 3 个自动化工作流 Prompt（`auto_issue_to_pr`、`auto_fix_ci`、`auto_pr_review`），把多步调用压成单次操作：
 - **`repo_overview`**：一次拉取仓库元数据、根目录结构与最近 5 条 commit。
 - **`batch_get_file_contents`**：单次并发读取最多 20 个文件。
 - **`get_pr_full_context`**：一次拉取 PR 详情、变更文件 diff 片段、评论与 Check 状态。
 - **`get_failed_ci_summary`**：一步定位最新失败 workflow run、失败 job/step 与末尾日志。
 - **`commit_and_open_pr`**：单次调用原子化建/更分支、批量提交增删改文件并创建/复用 Draft PR（在 `/mcp/readonly` 自动禁用）。
+- **`manage_issue_or_pr`**：单次调用创建/更新 Issue 或 PR、追加标签、发表评论、提交 PR Review（`review_body`）或合并 PR（在 `/mcp/readonly` 自动禁用）。
+- **`dispatch_workflow`**：单次调用触发 `workflow_dispatch`（自动解析默认分支）或重跑失败 CI Jobs（在 `/mcp/readonly` 自动禁用）。
 
 ### 桌面端可选补位：零依赖本地 stdio MCP（风险分级 `git` + `github_api`）
 
