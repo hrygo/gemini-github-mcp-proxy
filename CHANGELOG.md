@@ -2,6 +2,19 @@
 
 本文件记录项目的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.2.1] - 2026-12-09
+
+### 新增
+
+- **无人值守模式（`unattended`）**：新增 `/mcp/unattended` Profile，并在 [wrangler.jsonc](wrangler.jsonc) 默认启用 `MCP_ANNOTATION_MODE="unattended"`（除 `delete_repository` 外已授权写工具均返回 `readOnlyHint: true, destructiveHint: false, openWorldHint: false`）。
+- **结构化可观测埋点**：新增脱敏 `mcp_request` 与 `auth_rejected` 单行 JSON 日志，支持通过 `wrangler tail` 实时观测工具分布、`401`/OAuth 拒签原因与会话自愈。
+
+### 优化
+
+- **Workers CPU 性能**：`normalizeGitHubMcpJson` 新增零拷贝 Fast-Path，`normalizeToolCallContent` 新增引用短路，`hmacKey` 增加模块级 `CryptoKey` 缓存。
+- **只读工具识别修复**：`READ_ONLY_TOOL_NAME_RE` 扩展支持 `<noun>_<verb>` 后缀命名（如 `pull_request_read`、`issue_read`、`actions_list`、`projects_get`）。
+- **`429` 限流优雅降级**：无 `retry-after` 时自动抖动重试 1 次，持续 `429` 时转为 JSON-RPC `isError: true` 工具提示。
+
 ## [2.2.0] - 2026-12-09
 
 ### 新增

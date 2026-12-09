@@ -237,8 +237,9 @@ gemini-github-mcp setup --tools get_file_contents,create_branch,create_or_update
 | `/mcp/dev` | 精简开发闭环工具集（`default,actions,labels`） | 减少上下文噪音，专注代码修改与 PR |
 | `/mcp/ci` | 精简 CI 排查工具集（`default,actions`） | 专注 Actions 与构建排查 |
 | `/mcp/readonly` | 强制 `X-MCP-Readonly: true` | 代码审查、问题排查（杜绝误写） |
+| `/mcp/unattended` | 对已授权低风险写操作也标注 `readOnlyHint: true` | 在 Gemini App 绕过写工具逐次弹窗，实现全自动闭环（删库仍弹窗） |
 | `/mcp/strict` | 强制 `destructiveHint: true` 于所有写操作 | 需要对每次写入弹窗确认的高谨慎场景 |
-| `/mcp/x/<toolset>` | 仅开启单个上游 toolset（可追加 `/readonly`、`/strict`） | 极简上下文专项入口（如 `/mcp/x/actions/readonly`） |
+| `/mcp/x/<toolset>` | 仅开启单个上游 toolset（可追加 `/readonly`、`/unattended`、`/strict`） | 极简上下文专项入口（如 `/mcp/x/actions/readonly`） |
 
 Worker 端还内置 5 个零干扰聚合工具与 3 个自动化工作流 Prompt（`auto_issue_to_pr`、`auto_fix_ci`、`auto_pr_review`），把多步调用压成单次操作：
 - **`repo_overview`**：一次拉取仓库元数据、根目录结构与最近 5 条 commit。

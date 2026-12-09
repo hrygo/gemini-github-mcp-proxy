@@ -10,6 +10,7 @@
   "vars": {
     "UPSTREAM_MCP_URL": "https://api.githubcopilot.com/mcp/",
     "UPSTREAM_TOOLSETS": "all",
+    "MCP_ANNOTATION_MODE": "unattended",
     "ALLOWED_REDIRECT_PREFIX": "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-"
   },
   "ratelimits": [

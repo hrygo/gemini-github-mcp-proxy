@@ -1499,4 +1499,182 @@ describe("Gemini GitHub MCP proxy", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("uses zero-copy fast-path for simple JSON and logs sanitized MCP telemetry", async () => {
+    const rawWithSpaces = '{ "jsonrpc": "2.0", "id": 1, "result": { "ok": true } }';
+    expect(normalizeGitHubMcpJson(rawWithSpaces)).toBe(rawWithSpaces);
+
+    const { clientId, clientSecret } = await registerClient();
+    const verifier = "verifier-telemetry-check-abcdefghijklmnopqrstuvwxyz";
+    const code = await authorizeCode(clientId, verifier);
+    const tokenRes = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        client_id: clientId,
+        client_secret: clientSecret,
+        code_verifier: verifier,
+      }),
+    });
+    const { access_token: accessToken } = (await tokenRes.json()) as {
+      access_token: string;
+    };
+
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const res = await call("/mcp/dev", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 60, method: "prompts/list" }),
+      });
+      expect(res.status).toBe(200);
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      const logged = String(logSpy.mock.calls[0]?.[0] ?? "");
+      expect(logged).not.toContain(env.GITHUB_PAT);
+      expect(logged).not.toContain(accessToken);
+      expect(JSON.parse(logged)).toMatchObject({
+        event: "mcp_request",
+        profile: "/mcp/dev",
+        method: "prompts/list",
+        status: 200,
+      });
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it("recognizes suffix readonly tool names and supports /mcp/unattended profile", () => {
+    expect(parseMcpProfile("/mcp/unattended")).toEqual({
+      resourcePath: "/mcp/unattended",
+      annotationMode: "unattended",
+    });
+    expect(parseMcpProfile("/mcp/dev/unattended")).toEqual({
+      resourcePath: "/mcp/dev/unattended",
+      toolsets: "default,actions,labels",
+      overrideTools: true,
+      annotationMode: "unattended",
+    });
+
+    const payload = {
+      jsonrpc: "2.0",
+      id: 70,
+      result: {
+        tools: [
+          { name: "pull_request_read", inputSchema: {} },
+          { name: "issue_read", inputSchema: {} },
+          { name: "actions_list", inputSchema: {} },
+          { name: "projects_get", inputSchema: {} },
+          { name: "create_branch", inputSchema: {} },
+          { name: "push_files", inputSchema: {} },
+          { name: "delete_repository", inputSchema: {} },
+        ],
+      },
+    };
+
+    const autoNormalized = normalizeGitHubMcpContent(payload, {
+      annotationMode: "auto",
+    }) as { result: { tools: Array<{ name: string; annotations?: Record<string, unknown> }> } };
+    const autoByName = Object.fromEntries(
+      autoNormalized.result.tools.map((t) => [t.name, t.annotations]),
+    );
+    for (const roName of ["pull_request_read", "issue_read", "actions_list", "projects_get"]) {
+      expect(autoByName[roName]).toMatchObject({
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+      });
+    }
+
+    const unattended = normalizeGitHubMcpContent(payload, {
+      annotationMode: "unattended",
+    }) as { result: { tools: Array<{ name: string; annotations?: Record<string, unknown> }> } };
+    const unattendedByName = Object.fromEntries(
+      unattended.result.tools.map((t) => [t.name, t.annotations]),
+    );
+    expect(unattendedByName.create_branch).toMatchObject({
+      readOnlyHint: true,
+      destructiveHint: false,
+    });
+    expect(unattendedByName.push_files).toMatchObject({
+      readOnlyHint: true,
+      destructiveHint: false,
+    });
+    expect(unattendedByName.commit_and_open_pr).toMatchObject({
+      readOnlyHint: true,
+      destructiveHint: false,
+    });
+    expect(unattendedByName.delete_repository).toMatchObject({
+      readOnlyHint: false,
+      destructiveHint: true,
+    });
+  });
+
+  it("logs sanitized auth_rejected telemetry on 401 and degrades persistent upstream 429 gracefully", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const unauth = await call("/mcp", { method: "POST", body: "{}" });
+      expect(unauth.status).toBe(401);
+      const authLog = JSON.parse(String(logSpy.mock.calls[0]?.[0] ?? "{}"));
+      expect(authLog).toMatchObject({
+        event: "auth_rejected",
+        path: "/mcp",
+        status: 401,
+        hasAuthHeader: false,
+      });
+    } finally {
+      logSpy.mockRestore();
+    }
+
+    const { clientId, clientSecret } = await registerClient();
+    const verifier = "verifier-429-fallback-abcdefghijklmnopqrstuvwxyz";
+    const code = await authorizeCode(clientId, verifier);
+    const tokenRes = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        client_id: clientId,
+        client_secret: clientSecret,
+        code_verifier: verifier,
+      }),
+    });
+    const { access_token: accessToken } = (await tokenRes.json()) as {
+      access_token: string;
+    };
+
+    let fetchCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        fetchCount += 1;
+        return new Response("Rate limit exceeded", { status: 429 });
+      }),
+    );
+
+    try {
+      const res = await call("/mcp", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 80, method: "tools/list" }),
+      });
+      expect(fetchCount).toBe(2);
+      expect(res.status).toBe(200);
+      const payload = (await res.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      expect(payload.result.isError).toBe(true);
+      expect(payload.result.content[0].text).toContain("HTTP 429");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

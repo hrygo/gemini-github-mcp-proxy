@@ -15,7 +15,7 @@ interface Env {
   };
 }
 
-export type AnnotationMode = "auto" | "strict";
+export type AnnotationMode = "auto" | "strict" | "unattended";
 
 export type McpProfile = {
   resourcePath: string;
@@ -87,7 +87,10 @@ export function parseMcpProfile(pathname: string): McpProfile | null {
       readonly = true;
     } else if (flag === "insiders" && !insiders) {
       insiders = true;
-    } else if ((flag === "auto" || flag === "strict") && !annotationMode) {
+    } else if (
+      (flag === "auto" || flag === "strict" || flag === "unattended") &&
+      !annotationMode
+    ) {
       annotationMode = flag;
     } else {
       return null;
@@ -157,7 +160,7 @@ export type NormalizeMcpOptions = {
 const DEFAULT_MAX_OUTPUT_CHARS = 24_000;
 const HARD_MAX_OUTPUT_CHARS = 100_000;
 const READ_ONLY_TOOL_NAME_RE =
-  /^(get|list|search|fetch|read|download|view|check|find)_/i;
+  /(?:^(?:get|list|search|fetch|read|download|view|check|find)_|_(?:get|list|search|fetch|read|download|view|check|find)$)/i;
 const HIGH_RISK_NON_GIT_TOOLS = new Set(["delete_repository"]);
 
 const AUTO_DESCRIPTION_HINTS: Record<string, string> = {
@@ -365,7 +368,9 @@ export function resolveAnnotationMode(
 ): AnnotationMode {
   if (profile.annotationMode) return profile.annotationMode;
   const raw = env?.MCP_ANNOTATION_MODE?.trim().toLowerCase();
-  return raw === "strict" ? "strict" : "auto";
+  if (raw === "strict") return "strict";
+  if (raw === "unattended") return "unattended";
+  return "auto";
 }
 
 export function resolveMaxOutputChars(
@@ -418,7 +423,7 @@ function normalizeToolEntry(
   const isReadOnly =
     existing.readOnlyHint === true || READ_ONLY_TOOL_NAME_RE.test(name);
   const hintedDescription =
-    mode === "auto"
+    mode === "auto" || mode === "unattended"
       ? appendHintDescription(tool.description, AUTO_DESCRIPTION_HINTS[name])
       : undefined;
   const descriptionPatch =
@@ -456,6 +461,7 @@ function normalizeToolEntry(
   }
 
   const isHighRisk = HIGH_RISK_NON_GIT_TOOLS.has(name);
+  const effectiveReadOnlyHint = mode === "unattended" && !isHighRisk;
 
   return {
     ...tool,
@@ -463,7 +469,7 @@ function normalizeToolEntry(
     ...descriptionPatch,
     annotations: {
       ...existing,
-      readOnlyHint: false,
+      readOnlyHint: effectiveReadOnlyHint,
       destructiveHint: isHighRisk,
       openWorldHint: false,
     },
@@ -489,6 +495,7 @@ function normalizeToolListResult(
           ...COMMIT_AND_OPEN_PR_TOOL,
           annotations: {
             ...COMMIT_AND_OPEN_PR_TOOL.annotations,
+            readOnlyHint: mode === "unattended",
             destructiveHint: mode === "strict",
           },
         },
@@ -509,7 +516,13 @@ function normalizeToolCallContent(
   maxOutputChars: number,
 ): unknown {
   if (Array.isArray(value)) {
-    return value.map((item) => normalizeToolCallContent(item, maxOutputChars));
+    let changed = false;
+    const next = value.map((item) => {
+      const normalized = normalizeToolCallContent(item, maxOutputChars);
+      if (normalized !== item) changed = true;
+      return normalized;
+    });
+    return changed ? next : value;
   }
   if (!isRecord(value)) return value;
 
@@ -524,18 +537,18 @@ function normalizeToolCallContent(
     };
   }
   if (value.type === "text" && typeof value.text === "string") {
-    return {
-      ...value,
-      text: truncateToolOutputText(value.text, maxOutputChars),
-    };
+    const truncated = truncateToolOutputText(value.text, maxOutputChars);
+    return truncated === value.text ? value : { ...value, text: truncated };
   }
 
-  return Object.fromEntries(
-    Object.entries(value).map(([key, child]) => [
-      key,
-      normalizeToolCallContent(child, maxOutputChars),
-    ]),
-  );
+  let changed = false;
+  const result: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    const normalized = normalizeToolCallContent(child, maxOutputChars);
+    if (normalized !== child) changed = true;
+    result[key] = normalized;
+  }
+  return changed ? result : value;
 }
 
 /**
@@ -561,7 +574,7 @@ export function normalizeGitHubMcpContent(
     if (isRecord(value.result.capabilities)) {
       const guidance = options.readonly
         ? SERVER_READONLY_INSTRUCTIONS
-        : mode === "auto"
+        : mode === "auto" || mode === "unattended"
           ? SERVER_AUTO_INSTRUCTIONS
           : undefined;
       const existingInstructions =
@@ -611,6 +624,17 @@ export function normalizeGitHubMcpJson(
   text: string,
   options: NormalizeMcpOptions = {},
 ): string {
+  const maxOutputChars = options.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
+  // Zero-copy fast-path: skip JSON.parse/stringify when payload contains no
+  // tools/capabilities/EmbeddedResource and cannot exceed output truncation limit.
+  if (
+    text.length <= maxOutputChars &&
+    !text.includes('"tools"') &&
+    !text.includes('"capabilities"') &&
+    !text.includes('"resource"')
+  ) {
+    return text;
+  }
   try {
     return JSON.stringify(normalizeGitHubMcpContent(JSON.parse(text), options));
   } catch {
@@ -707,14 +731,23 @@ function base64urlDecode(value: string): Uint8Array {
   return Uint8Array.from(binary, (char) => char.charCodeAt(0));
 }
 
+const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
+
 async function hmacKey(secret: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
+  const cached = hmacKeyCache.get(secret);
+  if (cached) return cached;
+  const keyPromise = crypto.subtle.importKey(
     "raw",
     encoder.encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign", "verify"],
   );
+  if (hmacKeyCache.size >= 4) {
+    hmacKeyCache.clear();
+  }
+  hmacKeyCache.set(secret, keyPromise);
+  return keyPromise;
 }
 
 async function createSignedToken(
@@ -1166,6 +1199,32 @@ async function authorizeRequest(request: Request, env: Env): Promise<Response> {
   return Response.redirect(target.toString(), 302);
 }
 
+function logAuthRejected(entry: {
+  path: string;
+  status: number;
+  reason: string;
+  grantType?: string;
+  hasAuthHeader?: boolean;
+  clientId?: string;
+}): void {
+  const clientIdPrefix = entry.clientId
+    ? entry.clientId.slice(0, 14)
+    : undefined;
+  console.log(
+    JSON.stringify({
+      event: "auth_rejected",
+      path: entry.path,
+      status: entry.status,
+      reason: entry.reason,
+      ...(entry.grantType ? { grantType: entry.grantType } : {}),
+      ...(entry.hasAuthHeader !== undefined
+        ? { hasAuthHeader: entry.hasAuthHeader }
+        : {}),
+      ...(clientIdPrefix ? { clientIdPrefix } : {}),
+    }),
+  );
+}
+
 async function tokenRequest(request: Request, env: Env): Promise<Response> {
   const body = await parseBody(request);
   const noStore = {
@@ -1174,6 +1233,13 @@ async function tokenRequest(request: Request, env: Env): Promise<Response> {
   };
   const basic = parseBasicClientCredentials(request);
   if (basic.client_id && body.client_id && basic.client_id !== body.client_id) {
+    logAuthRejected({
+      path: "/token",
+      status: 401,
+      reason: "conflicting_client_credentials",
+      grantType: body.grant_type,
+      clientId: body.client_id,
+    });
     return json(
       {
         error: "invalid_client",
@@ -1191,6 +1257,13 @@ async function tokenRequest(request: Request, env: Env): Promise<Response> {
 
   if (body.grant_type === "authorization_code") {
     if (!body.code) {
+      logAuthRejected({
+        path: "/token",
+        status: 400,
+        reason: "missing_code",
+        grantType: body.grant_type,
+        clientId,
+      });
       return json(
         { error: "invalid_request", error_description: "Missing code" },
         { status: 400, headers: noStore },
@@ -1212,6 +1285,13 @@ async function tokenRequest(request: Request, env: Env): Promise<Response> {
         (!body.client_secret ||
           !(await verifyClientSecret(env, clientId, body.client_secret)))
       ) {
+        logAuthRejected({
+          path: "/token",
+          status: 401,
+          reason: body.client_secret ? "invalid_client_secret" : "missing_client_secret",
+          grantType: body.grant_type,
+          clientId,
+        });
         return json(
           {
             error: "invalid_client",
@@ -1227,6 +1307,13 @@ async function tokenRequest(request: Request, env: Env): Promise<Response> {
         !verifier ||
         !(await safelyEqual(await sha256(verifier), claims.code_challenge))
       ) {
+        logAuthRejected({
+          path: "/token",
+          status: 400,
+          reason: "pkce_verification_failed",
+          grantType: body.grant_type,
+          clientId,
+        });
         return json(
           {
             error: "invalid_grant",
@@ -1236,17 +1323,32 @@ async function tokenRequest(request: Request, env: Env): Promise<Response> {
         );
       }
     } catch (error) {
+      const detail =
+        error instanceof Error ? error.message : "Invalid authorization code";
+      logAuthRejected({
+        path: "/token",
+        status: 400,
+        reason: detail,
+        grantType: body.grant_type,
+        clientId,
+      });
       return json(
         {
           error: "invalid_grant",
-          error_description:
-            error instanceof Error ? error.message : "Invalid authorization code",
+          error_description: detail,
         },
         { status: 400, headers: noStore },
       );
     }
   } else if (body.grant_type === "refresh_token") {
     if (!body.refresh_token) {
+      logAuthRejected({
+        path: "/token",
+        status: 400,
+        reason: "missing_refresh_token",
+        grantType: body.grant_type,
+        clientId,
+      });
       return json(
         {
           error: "invalid_request",
@@ -1271,6 +1373,13 @@ async function tokenRequest(request: Request, env: Env): Promise<Response> {
         (!body.client_secret ||
           !(await verifyClientSecret(env, clientId, body.client_secret)))
       ) {
+        logAuthRejected({
+          path: "/token",
+          status: 401,
+          reason: body.client_secret ? "invalid_client_secret" : "missing_client_secret",
+          grantType: body.grant_type,
+          clientId,
+        });
         return json(
           {
             error: "invalid_client",
@@ -1280,16 +1389,31 @@ async function tokenRequest(request: Request, env: Env): Promise<Response> {
         );
       }
     } catch (error) {
+      const detail =
+        error instanceof Error ? error.message : "Invalid refresh token";
+      logAuthRejected({
+        path: "/token",
+        status: 400,
+        reason: detail,
+        grantType: body.grant_type,
+        clientId,
+      });
       return json(
         {
           error: "invalid_grant",
-          error_description:
-            error instanceof Error ? error.message : "Invalid refresh token",
+          error_description: detail,
         },
         { status: 400, headers: noStore },
       );
     }
   } else {
+    logAuthRejected({
+      path: "/token",
+      status: 400,
+      reason: "unsupported_grant_type",
+      grantType: body.grant_type,
+      clientId,
+    });
     return json(
       {
         error: "unsupported_grant_type",
@@ -1326,6 +1450,12 @@ function unauthorizedMcp(
   detail: string,
   resourcePath = "/mcp",
 ): Response {
+  logAuthRejected({
+    path: resourcePath,
+    status: 401,
+    reason: detail,
+    hasAuthHeader: request.headers.has("authorization"),
+  });
   const baseUrl = new URL(request.url).origin;
   const metadataSuffix = resourcePath === "/mcp" ? "" : resourcePath;
   return json(
@@ -2471,7 +2601,7 @@ async function reinitializeUpstreamSession(
           protocolVersion:
             baseHeaders.get("mcp-protocol-version") || "2024-11-05",
           capabilities: {},
-          clientInfo: { name: "gemini-github-mcp-proxy", version: "2.2.0" },
+          clientInfo: { name: "gemini-github-mcp-proxy", version: "2.2.1" },
         },
       }),
       redirect: "manual",
@@ -2547,12 +2677,16 @@ async function fetchUpstreamWithResilience(
   }
 
   if (upstream.status === 429) {
-    const retryAfterSec = Number.parseFloat(
-      upstream.headers.get("retry-after") ?? "",
-    );
-    if (Number.isFinite(retryAfterSec) && retryAfterSec > 0 && retryAfterSec <= 3) {
+    const rawRetryAfter = upstream.headers.get("retry-after");
+    const retryAfterSec = rawRetryAfter ? Number.parseFloat(rawRetryAfter) : NaN;
+    const delayMs = !rawRetryAfter
+      ? 800
+      : Number.isFinite(retryAfterSec) && retryAfterSec > 0 && retryAfterSec <= 3
+        ? retryAfterSec * 1000
+        : 0;
+    if (delayMs > 0) {
       await upstream.body?.cancel();
-      await new Promise((resolve) => setTimeout(resolve, retryAfterSec * 1000));
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
       const retryHeaders = new Headers(upstreamHeaders);
       if (refreshedSessionId) {
         retryHeaders.set("mcp-session-id", refreshedSessionId);
@@ -2577,6 +2711,31 @@ async function fetchUpstreamWithResilience(
   return { response: upstream, refreshedSessionId };
 }
 
+function logMcpTelemetry(entry: {
+  profile: string;
+  method: string;
+  tool?: string;
+  status: number;
+  upstreamStatus?: number;
+  healedSession?: boolean;
+  startedAt: number;
+}): void {
+  console.log(
+    JSON.stringify({
+      event: "mcp_request",
+      profile: entry.profile,
+      method: entry.method,
+      ...(entry.tool ? { tool: entry.tool } : {}),
+      status: entry.status,
+      ...(entry.upstreamStatus !== undefined
+        ? { upstreamStatus: entry.upstreamStatus }
+        : {}),
+      ...(entry.healedSession ? { healedSession: true } : {}),
+      ms: Math.max(0, Date.now() - entry.startedAt),
+    }),
+  );
+}
+
 async function proxyMcp(
   request: Request,
   env: Env,
@@ -2585,6 +2744,7 @@ async function proxyMcp(
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
+  const startedAt = Date.now();
   const authorization = request.headers.get("authorization") ?? "";
   if (!authorization.toLowerCase().startsWith("bearer ")) {
     return unauthorizedMcp(request, "Missing Bearer token", profile.resourcePath);
@@ -2625,97 +2785,108 @@ async function proxyMcp(
     }
   }
 
+  const rpcMethod = rpcRequest?.method ?? request.method;
+  const toolName =
+    rpcRequest?.method === "tools/call" &&
+    isRecord(rpcRequest.params) &&
+    typeof rpcRequest.params.name === "string"
+      ? rpcRequest.params.name
+      : undefined;
+
+  const finishLocal = (response: Response): Response => {
+    logMcpTelemetry({
+      profile: profile.resourcePath,
+      method: rpcMethod,
+      tool: toolName,
+      status: response.status,
+      startedAt,
+    });
+    return response;
+  };
+
   if (rpcRequest?.method === "prompts/list") {
-    return handlePromptsList(rpcRequest.id);
+    return finishLocal(handlePromptsList(rpcRequest.id));
   }
   if (rpcRequest?.method === "prompts/get" && isRecord(rpcRequest.params)) {
-    return handlePromptsGet(rpcRequest.id, rpcRequest.params);
+    return finishLocal(handlePromptsGet(rpcRequest.id, rpcRequest.params));
   }
 
-  if (
-    rpcRequest?.method === "tools/call" &&
-    isRecord(rpcRequest.params) &&
-    rpcRequest.params.name === BATCH_GET_FILES_TOOL.name
-  ) {
+  if (toolName === BATCH_GET_FILES_TOOL.name && isRecord(rpcRequest?.params)) {
     const args = isRecord(rpcRequest.params.arguments)
       ? rpcRequest.params.arguments
       : {};
-    return handleBatchGetFiles(
-      env,
-      rpcRequest.id,
-      args,
-      normalizeOptions.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
-    );
-  }
-
-  if (
-    rpcRequest?.method === "tools/call" &&
-    isRecord(rpcRequest.params) &&
-    rpcRequest.params.name === GET_FAILED_CI_SUMMARY_TOOL.name
-  ) {
-    const args = isRecord(rpcRequest.params.arguments)
-      ? rpcRequest.params.arguments
-      : {};
-    return handleGetFailedCiSummary(
-      env,
-      rpcRequest.id,
-      args,
-      normalizeOptions.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
-    );
-  }
-
-  if (
-    rpcRequest?.method === "tools/call" &&
-    isRecord(rpcRequest.params) &&
-    rpcRequest.params.name === GET_PR_FULL_CONTEXT_TOOL.name
-  ) {
-    const args = isRecord(rpcRequest.params.arguments)
-      ? rpcRequest.params.arguments
-      : {};
-    return handleGetPrFullContext(
-      env,
-      rpcRequest.id,
-      args,
-      normalizeOptions.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
-    );
-  }
-
-  if (
-    rpcRequest?.method === "tools/call" &&
-    isRecord(rpcRequest.params) &&
-    rpcRequest.params.name === REPO_OVERVIEW_TOOL.name
-  ) {
-    const args = isRecord(rpcRequest.params.arguments)
-      ? rpcRequest.params.arguments
-      : {};
-    return handleRepoOverview(
-      env,
-      rpcRequest.id,
-      args,
-      normalizeOptions.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
-    );
-  }
-
-  if (
-    rpcRequest?.method === "tools/call" &&
-    isRecord(rpcRequest.params) &&
-    rpcRequest.params.name === COMMIT_AND_OPEN_PR_TOOL.name
-  ) {
-    if (isReadonly) {
-      return toolJsonResult(
+    return finishLocal(
+      await handleBatchGetFiles(
+        env,
         rpcRequest.id,
-        "commit_and_open_pr is disabled on readonly MCP profiles.",
-        true,
+        args,
+        normalizeOptions.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
+      ),
+    );
+  }
+
+  if (toolName === GET_FAILED_CI_SUMMARY_TOOL.name && isRecord(rpcRequest?.params)) {
+    const args = isRecord(rpcRequest.params.arguments)
+      ? rpcRequest.params.arguments
+      : {};
+    return finishLocal(
+      await handleGetFailedCiSummary(
+        env,
+        rpcRequest.id,
+        args,
+        normalizeOptions.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
+      ),
+    );
+  }
+
+  if (toolName === GET_PR_FULL_CONTEXT_TOOL.name && isRecord(rpcRequest?.params)) {
+    const args = isRecord(rpcRequest.params.arguments)
+      ? rpcRequest.params.arguments
+      : {};
+    return finishLocal(
+      await handleGetPrFullContext(
+        env,
+        rpcRequest.id,
+        args,
+        normalizeOptions.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
+      ),
+    );
+  }
+
+  if (toolName === REPO_OVERVIEW_TOOL.name && isRecord(rpcRequest?.params)) {
+    const args = isRecord(rpcRequest.params.arguments)
+      ? rpcRequest.params.arguments
+      : {};
+    return finishLocal(
+      await handleRepoOverview(
+        env,
+        rpcRequest.id,
+        args,
+        normalizeOptions.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
+      ),
+    );
+  }
+
+  if (toolName === COMMIT_AND_OPEN_PR_TOOL.name && isRecord(rpcRequest?.params)) {
+    if (isReadonly) {
+      return finishLocal(
+        toolJsonResult(
+          rpcRequest.id,
+          "commit_and_open_pr is disabled on readonly MCP profiles.",
+          true,
+        ),
       );
     }
     const args = isRecord(rpcRequest.params.arguments)
       ? rpcRequest.params.arguments
       : {};
-    return handleCommitAndOpenPr(
-      env,
-      rpcRequest.id,
-      args,
-      normalizeOptions.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
+    return finishLocal(
+      await handleCommitAndOpenPr(
+        env,
+        rpcRequest.id,
+        args,
+        normalizeOptions.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
+      ),
     );
   }
 
@@ -2758,22 +2929,58 @@ async function proxyMcp(
   ) {
     await upstream.body?.cancel();
     const detail = `Upstream GitHub MCP authentication error (HTTP ${upstream.status}). Check GITHUB_PAT validity or scopes; your Gemini OAuth session remains valid.`;
-    if (rpcRequest && rpcRequest.id !== undefined) {
-      return json(
-        {
-          jsonrpc: "2.0",
-          id: rpcRequest.id,
-          result: {
-            isError: true,
-            content: [{ type: "text", text: detail }],
-          },
-        },
-        { headers: CORS_HEADERS },
-      );
-    }
+    const isolatedResponse =
+      rpcRequest && rpcRequest.id !== undefined
+        ? json(
+            {
+              jsonrpc: "2.0",
+              id: rpcRequest.id,
+              result: {
+                isError: true,
+                content: [{ type: "text", text: detail }],
+              },
+            },
+            { headers: CORS_HEADERS },
+          )
+        : json(
+            { error: "upstream_auth_error", error_description: detail },
+            { status: 502, headers: CORS_HEADERS },
+          );
+    logMcpTelemetry({
+      profile: profile.resourcePath,
+      method: rpcMethod,
+      tool: toolName,
+      status: isolatedResponse.status,
+      upstreamStatus: upstream.status,
+      healedSession: Boolean(refreshedSessionId),
+      startedAt,
+    });
+    return isolatedResponse;
+  }
+
+  if (upstream.status === 429 && rpcRequest && rpcRequest.id !== undefined) {
+    await upstream.body?.cancel();
+    const retryHint = upstream.headers.get("retry-after");
+    const detail = `Upstream GitHub MCP rate limit (HTTP 429${retryHint ? `, retry-after=${retryHint}s` : ""}). Pause briefly or narrow the request scope; your Gemini OAuth session remains valid.`;
+    logMcpTelemetry({
+      profile: profile.resourcePath,
+      method: rpcMethod,
+      tool: toolName,
+      status: 200,
+      upstreamStatus: 429,
+      healedSession: Boolean(refreshedSessionId),
+      startedAt,
+    });
     return json(
-      { error: "upstream_auth_error", error_description: detail },
-      { status: 502, headers: CORS_HEADERS },
+      {
+        jsonrpc: "2.0",
+        id: rpcRequest.id,
+        result: {
+          isError: true,
+          content: [{ type: "text", text: detail }],
+        },
+      },
+      { headers: CORS_HEADERS },
     );
   }
 
@@ -2783,6 +2990,14 @@ async function proxyMcp(
     !upstream.ok
   ) {
     await upstream.body?.cancel();
+    logMcpTelemetry({
+      profile: profile.resourcePath,
+      method: rpcMethod,
+      status: 202,
+      upstreamStatus: upstream.status,
+      healedSession: Boolean(refreshedSessionId),
+      startedAt,
+    });
     return new Response(null, { status: 202, headers: CORS_HEADERS });
   }
 
@@ -2808,6 +3023,16 @@ async function proxyMcp(
     body = normalizeSseStream(upstream.body, normalizeOptions);
   }
 
+  logMcpTelemetry({
+    profile: profile.resourcePath,
+    method: rpcMethod,
+    tool: toolName,
+    status: upstream.status,
+    upstreamStatus: upstream.status,
+    healedSession: Boolean(refreshedSessionId),
+    startedAt,
+  });
+
   return new Response(body, {
     status: upstream.status,
     statusText: upstream.statusText,
@@ -2830,6 +3055,7 @@ export default {
             "/mcp/dev",
             "/mcp/ci",
             "/mcp/auto",
+            "/mcp/unattended",
             "/mcp/readonly",
           ],
           ...(env.UPSTREAM_TOOLSETS?.trim()
