@@ -2,6 +2,15 @@
 
 本文件记录项目的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.5.0] - 2026-12-10
+
+### 新增
+
+- **本机 30 天免 PIN 重授权**：授权成功后浏览器获得一枚 `ggmp_device` 信任 Cookie（HMAC-SHA256 绑定 `SIGNING_SECRET`、`HttpOnly; Secure; SameSite=Lax`、30 天）。30 天内再次打开 `/authorize`（重新添加 Connector、重新注册客户端、重装 App）直接下发授权码并跳转，不再出现 PIN 表单。
+  - 仍然强制 PKCE（`S256`）、`redirect_uri` 白名单与签名授权码；Cookie 只替代"输入 PIN"这一步。
+  - 轮换 `SIGNING_SECRET` 会同时作废所有访问令牌与信任 Cookie，行为可预期。
+  - 显式 `prompt=consent`、Cookie 篡改或过期时照旧显示 PIN 表单。
+
 ## [2.4.0] - 2026-12-10
 
 ### 新增

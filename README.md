@@ -261,6 +261,8 @@ gemini-github-mcp setup --tools get_file_contents,create_branch,create_or_update
 
 `401` 还会返回机器可读的 `error_code`（`missing_token` / `invalid_token` / `token_expired`）与 `hint`。客户端报「连接超时」时，按 [TROUBLESHOOTING](TROUBLESHOOTING.md) 的三步定位，不要先轮换 Secret。
 
+授权成功后浏览器会记住本机 30 天（`ggmp_device` 信任 Cookie），30 天内重新添加 Connector 或重装 App 都不会再弹 PIN 表单；轮换 `SIGNING_SECRET` 会同时作废令牌与该 Cookie。
+
 Worker 端还内置 7 个零干扰聚合工具与 3 个自动化工作流 Prompt（`auto_issue_to_pr`、`auto_fix_ci`、`auto_pr_review`），把多步调用压成单次操作：
 - **`repo_overview`**：一次拉取仓库元数据、根目录结构与最近 5 条 commit。
 - **`batch_get_file_contents`**：单次并发读取最多 20 个文件。

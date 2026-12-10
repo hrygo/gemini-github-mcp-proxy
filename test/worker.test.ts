@@ -228,6 +228,69 @@ describe("Gemini GitHub MCP proxy", () => {
     });
   });
 
+  it("remembers a browser so reconnecting within 30 days skips the PIN form", async () => {
+    const { clientId } = await registerClient();
+    const verifier = "device-trust-verifier-value";
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(verifier),
+    );
+    const challenge = btoa(String.fromCharCode(...new Uint8Array(digest)))
+      .replaceAll("+", "-")
+      .replaceAll("/", "_")
+      .replace(/=+$/, "");
+    const form = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: testRedirectUri,
+      state: "reinstall-state",
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+    });
+
+    const approved = await call("/authorize", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        ...Object.fromEntries(form),
+        pin: env.ADMIN_PIN,
+      }),
+    });
+    expect(approved.status).toBe(302);
+    const setCookie = approved.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain("ggmp_device=");
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("Max-Age=2592000");
+    const cookie = setCookie.split(";")[0];
+
+    const silent = await call(`/authorize?${form}`, { headers: { cookie } });
+    expect(silent.status).toBe(302);
+    expect(getRedirectLocation(silent).searchParams.get("state")).toBe(
+      "reinstall-state",
+    );
+    expect(getRedirectLocation(silent).searchParams.get("code")).toBeTruthy();
+
+    const withoutCookie = await call(`/authorize?${form}`);
+    expect(withoutCookie.status).toBe(200);
+    expect(await withoutCookie.text()).toContain('id="pin"');
+
+    const forcedConsent = await call(`/authorize?${form}&prompt=consent`, {
+      headers: { cookie },
+    });
+    expect(forcedConsent.status).toBe(200);
+
+    const tampered = await call(`/authorize?${form}`, {
+      headers: { cookie: `${cookie.slice(0, -2)}AA` },
+    });
+    expect(tampered.status).toBe(200);
+
+    const afterSecretRotation = await call(
+      `/authorize?${form}`,
+      { headers: { cookie } },
+      { SIGNING_SECRET: "rotated-signing-secret" },
+    );
+    expect(afterSecretRotation.status).toBe(200);
+  });
+
   it("publishes OAuth metadata", async () => {
     const response = await call("/.well-known/oauth-authorization-server");
     expect(response.status).toBe(200);

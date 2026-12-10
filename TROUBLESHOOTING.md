@@ -201,13 +201,19 @@ gemini-github-mcp client --redirect-uri "<粘贴重定向 URI>"
 
 ## OAuth 授权页反复出现
 
-检查：
+自 v2.5.0 起，成功授权后浏览器会记住本机 30 天：30 天内重新添加 Connector、重新注册客户端或重装 App 都不会再弹 PIN 表单。若仍然每次都出现 PIN 页，说明不是"没记住"，而是下面几种情况之一：
 
-1. 是否输入了 setup 最后输出的 12 位 PIN。
-2. 如果只是 PIN 丢失，运行 `gemini-github-mcp setup --pin-only`；如果运行过 `setup --rotate`，旧 PIN 和旧令牌全部失效。
-3. Worker 日志中是否有 `/authorize` 400，通常是回调前缀不匹配。
-4. 是否在 Gemini 中重新添加了 Connector。
-5. 授权页是否已超过约 10 分钟的有效期。
+1. 换了浏览器或 App 的 WebKit 数据被清空（无痕窗口、清除网站数据、换机）→ 需要重新输入一次 PIN。
+2. 轮换过 `SIGNING_SECRET`（信任 Cookie 与全部令牌一起失效）→ 重新输入一次 PIN，之后恢复免 PIN。
+3. 客户端显式带了 `prompt=consent` → 按设计仍显示表单。
+4. 未输入 setup 最后输出的 12 位 PIN，或 PIN 输入错误。
+
+其它排查：
+
+1. 如果只是 PIN 丢失，运行 `gemini-github-mcp setup --pin-only`；如果运行过 `setup --rotate`，旧 PIN 和旧令牌全部失效。
+2. Worker 日志中是否有 `/authorize` 400，通常是回调前缀不匹配。
+3. 是否在 Gemini 中重新添加了 Connector。
+4. 授权页是否已超过约 10 分钟的有效期。
 
 如果授权页返回 `429 Too many authorization attempts`，说明同一来源一分钟内提交 PIN 超过 10 次。等待 60 秒后重试；不要连续脚本化尝试。
 

@@ -19,6 +19,12 @@ const DEFAULT_REDIRECT_PREFIX =
 const AUTH_CODE_TTL_SECONDS = 600;
 const TOKEN_TTL_SECONDS = 315_360_000;
 const AUTHORIZE_RATE_LIMIT_PERIOD_SECONDS = 60;
+// A browser that already completed the PIN flow is remembered for a month, so
+// re-adding or re-registering the connector (the usual Gemini reinstall) does
+// not interrupt the user with the PIN form again. Rotating SIGNING_SECRET
+// invalidates every trust cookie, exactly like it invalidates access tokens.
+const DEVICE_COOKIE_NAME = "ggmp_device";
+const DEVICE_TRUST_SECONDS = 30 * 24 * 60 * 60;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -162,6 +168,60 @@ async function clientSecretFor(env: Env, clientId: string): Promise<string> {
   return base64url(new Uint8Array(signature));
 }
 
+function readCookie(header: string | null, name: string): string {
+  if (!header) return "";
+  for (const part of header.split(";")) {
+    const index = part.indexOf("=");
+    if (index < 0) continue;
+    if (part.slice(0, index).trim() !== name) continue;
+    return part.slice(index + 1).trim();
+  }
+  return "";
+}
+
+async function deviceTrustCookie(env: Env, expiresAt: number): Promise<string> {
+  const payload = base64url(JSON.stringify({ v: 1, exp: expiresAt }));
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    await hmacKey(env.SIGNING_SECRET),
+    encoder.encode(`device-trust:${payload}`),
+  );
+  return `${payload}.${base64url(new Uint8Array(signature))}`;
+}
+
+/**
+ * True when this browser already passed the PIN check within the trust window.
+ * Only the PIN form is skipped: redirect allow-listing, PKCE verification and
+ * the signed authorization code all still run, and the cookie itself is an
+ * HMAC bound to SIGNING_SECRET.
+ */
+async function hasTrustedDevice(request: Request, env: Env): Promise<boolean> {
+  if (!env.ADMIN_PIN) return false;
+  const raw = readCookie(request.headers.get("cookie"), DEVICE_COOKIE_NAME);
+  const [payload, signature] = raw.split(".");
+  if (!payload || !signature) return false;
+  try {
+    const valid = await crypto.subtle.verify(
+      "HMAC",
+      await hmacKey(env.SIGNING_SECRET),
+      Uint8Array.from(base64urlDecode(signature)).buffer,
+      encoder.encode(`device-trust:${payload}`),
+    );
+    if (!valid) return false;
+    const parsed = JSON.parse(decoder.decode(base64urlDecode(payload))) as {
+      v?: number;
+      exp?: number;
+    };
+    return (
+      parsed.v === 1 &&
+      typeof parsed.exp === "number" &&
+      parsed.exp > Date.now() / 1000
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Stable, non-reversible identifier for the signing secret. It changes exactly
  * when `SIGNING_SECRET` is rotated, which is the moment every previously issued
@@ -291,7 +351,7 @@ function authorizationPage(
         title: "Authorize Gemini GitHub MCP",
         description:
           "Enter the 12-digit authorization PIN generated during deployment. Once authorized, Gemini can invoke your GitHub Remote MCP tools.",
-        hint: 'This page is valid for about 10 minutes. If you see "Session token is expired", restart the connector flow in Gemini.',
+        hint: 'This page is valid for about 10 minutes. After a successful authorization this browser is remembered for 30 days, so re-adding the connector will not ask for the PIN again. If you see "Session token is expired", restart the connector flow in Gemini.',
         label: "Authorization PIN",
         placeholder: "12-digit PIN",
         submit: "Authorize and continue",
@@ -301,7 +361,7 @@ function authorizationPage(
         title: "授权 Gemini GitHub MCP",
         description:
           "输入部署时生成的 12 位授权 PIN。授权后，Gemini 可调用 GitHub Remote MCP 的代码、Issue 与 PR 工具。",
-        hint: "此页面约 10 分钟内有效。若提示 Session token is expired，请回到 Gemini 重新添加 Connector。",
+        hint: "此页面约 10 分钟内有效。授权成功后本机将被记住 30 天，再次添加 Connector 时无需重输 PIN。若提示 Session token is expired，请回到 Gemini 重新添加 Connector。",
         label: "授权 PIN",
         placeholder: "输入 12 位数字 PIN",
         submit: "授权并继续",
@@ -524,6 +584,30 @@ export async function registerClient(request: Request, env: Env): Promise<Respon
   );
 }
 
+async function redirectWithAuthorizationCode(
+  env: Env,
+  params: URLSearchParams,
+  redirectUri: string,
+): Promise<Response> {
+  const code = await createSignedToken(
+    env,
+    {
+      typ: "auth_code",
+      client_id: params.get("client_id") ?? "gemini",
+      redirect_uri: redirectUri,
+      code_challenge: params.get("code_challenge")!,
+      code_challenge_method: "S256",
+      scope: params.get("scope") || DEFAULT_SCOPE,
+    },
+    AUTH_CODE_TTL_SECONDS,
+  );
+  const target = new URL(redirectUri);
+  target.searchParams.set("code", code);
+  const state = params.get("state");
+  if (state) target.searchParams.set("state", state);
+  return Response.redirect(target.toString(), 302);
+}
+
 export async function authorizeRequest(request: Request, env: Env): Promise<Response> {
   const params = new URL(request.url).searchParams;
   const english = prefersEnglish(request);
@@ -545,6 +629,18 @@ export async function authorizeRequest(request: Request, env: Env): Promise<Resp
           ? "This is a client implementation issue, not an expired session. The client must send code_challenge plus code_challenge_method=S256 when opening /authorize; update or re-register the connector, then retry."
           : "这是客户端实现问题，不是会话过期。客户端打开 /authorize 时必须携带 code_challenge 与 code_challenge_method=S256；请升级或重新注册 Connector 后重试。",
       );
+    }
+    if (params.get("prompt") !== "consent" && (await hasTrustedDevice(request, env))) {
+      // Reinstall path: this browser already entered the PIN within the trust
+      // window, so skip the form instead of making the user type it again.
+      console.log(
+        JSON.stringify({
+          event: "authorize_auto_approved",
+          reason: "device_trust_cookie",
+          clientIdPrefix: (params.get("client_id") ?? "").slice(0, 14),
+        }),
+      );
+      return redirectWithAuthorizationCode(env, params, redirectUri);
     }
     return new Response(authorizationPage(params, "", english), {
       headers: {
@@ -600,23 +696,16 @@ export async function authorizeRequest(request: Request, env: Env): Promise<Resp
   }
 
   params.delete("pin");
-  const code = await createSignedToken(
-    env,
-    {
-      typ: "auth_code",
-      client_id: params.get("client_id") ?? "gemini",
-      redirect_uri: redirectUri,
-      code_challenge: params.get("code_challenge")!,
-      code_challenge_method: "S256",
-      scope: params.get("scope") || DEFAULT_SCOPE,
-    },
-    AUTH_CODE_TTL_SECONDS,
+  const issued = await redirectWithAuthorizationCode(env, params, redirectUri);
+  const issuedHeaders = new Headers(issued.headers);
+  issuedHeaders.append(
+    "set-cookie",
+    `${DEVICE_COOKIE_NAME}=${await deviceTrustCookie(
+      env,
+      Math.floor(Date.now() / 1000) + DEVICE_TRUST_SECONDS,
+    )}; Path=/; Max-Age=${DEVICE_TRUST_SECONDS}; HttpOnly; Secure; SameSite=Lax`,
   );
-  const target = new URL(redirectUri);
-  target.searchParams.set("code", code);
-  const state = params.get("state");
-  if (state) target.searchParams.set("state", state);
-  return Response.redirect(target.toString(), 302);
+  return new Response(null, { status: issued.status, headers: issuedHeaders });
 }
 
 export function logAuthRejected(entry: {
