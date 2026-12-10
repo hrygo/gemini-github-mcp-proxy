@@ -2,6 +2,12 @@
 
 本文件记录项目的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.7.1] - 2026-12-10
+
+### 修复
+
+- `initialize` 返回的指令不再自称 `GitHubDevMCP`。此前 指令 首句写死了这个名字，客户端挂载名不同（如 `Gemini Github Mcp Proxy Oneshot`）时，模型会拿这个不存在的名字去调用，报 `Unknown MCP server: GitHubDevMCP`，掩盖了真正的失败原因（`list_mcp` 超时）。
+
 ## [2.7.0] - 2026-12-10
 
 ### 新增
