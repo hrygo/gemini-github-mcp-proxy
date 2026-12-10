@@ -3,6 +3,7 @@ import {
   COMMIT_AND_OPEN_PR_TOOL,
   DISPATCH_WORKFLOW_TOOL,
   GET_FAILED_CI_SUMMARY_TOOL,
+  GET_ISSUE_FULL_CONTEXT_TOOL,
   GET_PR_FULL_CONTEXT_TOOL,
   MANAGE_ISSUE_OR_PR_TOOL,
   REPO_OVERVIEW_TOOL,
@@ -400,6 +401,122 @@ async function handleGetFailedCiSummary(
   }
 }
 
+async function handleGetIssueFullContext(
+  env: Env,
+  rpcId: string | number | null | undefined,
+  args: Record<string, unknown>,
+  maxOutputChars: number,
+  extraHeaders: Record<string, string>,
+): Promise<Response> {
+  const owner = typeof args.owner === "string" ? args.owner.trim() : "";
+  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+  const issueNumber = parsePositiveInt(args.issue_number);
+  const maxComments = Math.min(parsePositiveInt(args.max_comments) ?? 30, 50);
+
+  if (!owner || !repo || issueNumber === undefined) {
+    return toolJsonResult(
+      rpcId,
+      "get_issue_full_context requires owner, repo, and positive integer issue_number.",
+      true,
+      extraHeaders,
+    );
+  }
+
+  const ghHeaders = githubHeaders(env.GITHUB_PAT);
+  const base = repoApiBase(owner, repo);
+
+  try {
+    const [issueRes, commentsRes] = await Promise.all([
+      fetch(`${base}/issues/${issueNumber}`, { headers: ghHeaders }),
+      fetch(`${base}/issues/${issueNumber}/comments?per_page=${maxComments}`, {
+        headers: ghHeaders,
+      }),
+    ]);
+
+    if (!issueRes.ok) {
+      const err = await readGitHubErrorDetail(issueRes);
+      await commentsRes.body?.cancel();
+      return toolJsonResult(
+        rpcId,
+        `Failed to fetch Issue #${issueNumber} (${err}). If #${issueNumber} is a Pull Request, call get_pr_full_context instead.`,
+        true,
+        extraHeaders,
+      );
+    }
+
+    const issue = (await issueRes.json()) as Record<string, unknown>;
+    let comments: Array<Record<string, unknown>> = [];
+    if (commentsRes.ok) {
+      comments = (await commentsRes.json()) as Array<Record<string, unknown>>;
+    } else {
+      await commentsRes.body?.cancel();
+    }
+
+    const labels = Array.isArray(issue.labels)
+      ? issue.labels
+          .map((label) => (isRecord(label) ? String(label.name ?? "") : String(label)))
+          .filter(Boolean)
+          .join(", ")
+      : "";
+    const assignees = Array.isArray(issue.assignees)
+      ? issue.assignees
+          .map((user) => (isRecord(user) ? String(user.login ?? "") : ""))
+          .filter(Boolean)
+          .join(", ")
+      : "";
+    const author =
+      isRecord(issue.user) && typeof issue.user.login === "string"
+        ? issue.user.login
+        : "unknown";
+    const isPullRequest = isRecord(issue.pull_request);
+    const body =
+      typeof issue.body === "string" && issue.body.trim() ? issue.body : "(no body)";
+    const commentsSection =
+      comments.length > 0
+        ? comments
+            .map((comment) => {
+              const login =
+                isRecord(comment.user) && typeof comment.user.login === "string"
+                  ? comment.user.login
+                  : "unknown";
+              const created =
+                typeof comment.created_at === "string" ? comment.created_at : "";
+              const text = String(comment.body ?? "").trim() || "(empty)";
+              return `- @${login}${created ? ` (${created})` : ""}: ${text}`;
+            })
+            .join("\n\n")
+        : "No comments.";
+
+    const output = [
+      `Issue #${issueNumber}: ${String(issue.title ?? "")}`,
+      `State: ${String(issue.state ?? "")}${isPullRequest ? " (this number is a Pull Request; prefer get_pr_full_context for files and checks)" : ""}`,
+      `Author: @${author} | Labels: ${labels || "none"} | Assignees: ${assignees || "none"}`,
+      `Comments: ${String(issue.comments ?? comments.length)} | Created: ${String(issue.created_at ?? "")} | Updated: ${String(issue.updated_at ?? "")}`,
+      `URL: ${String(issue.html_url ?? "")}`,
+      "",
+      "## Body",
+      String(body),
+      "",
+      `## Comments (${comments.length} shown)`,
+      commentsSection,
+    ].join("\n");
+
+    return toolJsonResult(
+      rpcId,
+      truncateToolOutputText(output, maxOutputChars),
+      false,
+      extraHeaders,
+    );
+  } catch (error) {
+    return toolJsonResult(
+      rpcId,
+      `Error fetching Issue #${issueNumber}: ${error instanceof Error ? error.message : String(error)}`,
+      true,
+      extraHeaders,
+    );
+  }
+}
+
 async function handleGetPrFullContext(
   env: Env,
   rpcId: string | number | null | undefined,
@@ -435,7 +552,7 @@ async function handleGetPrFullContext(
       await Promise.all([filesRes.body?.cancel(), commentsRes.body?.cancel()]);
       return toolJsonResult(
         rpcId,
-        `Failed to fetch PR #${pullNumber} (${err}).`,
+        `Failed to fetch PR #${pullNumber} (${err}). If #${pullNumber} is a plain issue, call get_issue_full_context instead.`,
         true,
         extraHeaders,
       );
@@ -1387,6 +1504,10 @@ export const VIRTUAL_TOOL_DISPATCH: Record<string, VirtualToolEntry> = {
   [GET_FAILED_CI_SUMMARY_TOOL.name]: {
     readonlyAllowed: true,
     handler: handleGetFailedCiSummary,
+  },
+  [GET_ISSUE_FULL_CONTEXT_TOOL.name]: {
+    readonlyAllowed: true,
+    handler: handleGetIssueFullContext,
   },
   [GET_PR_FULL_CONTEXT_TOOL.name]: {
     readonlyAllowed: true,

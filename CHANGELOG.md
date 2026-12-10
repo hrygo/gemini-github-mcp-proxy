@@ -2,6 +2,14 @@
 
 本文件记录项目的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.6.0] - 2026-12-10
+
+### 新增
+
+- **`get_issue_full_context`（只读）**：一次调用返回 Issue 的状态、标签、指派、完整正文与最近评论，补齐 `/mcp/oneshot` 只覆盖 PR 的缺口。此前该 Profile 的 Issue 能力只有写操作（建/改/评论/标签），读 Issue 无路可走；对普通 Issue 调 `get_pr_full_context` 会因 `/pulls/{n}` 404 而失败。
+- `get_pr_full_context` 的 404 提示改为显式指路：若编号是普通 Issue，应改用 `get_issue_full_context`。
+- 服务器指令与只读模式说明同步更新，提示模型优先使用新工具。
+
 ## [2.5.0] - 2026-12-10
 
 ### 新增

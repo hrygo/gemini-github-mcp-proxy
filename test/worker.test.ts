@@ -1315,6 +1315,128 @@ describe("Gemini GitHub MCP proxy", () => {
     }
   });
 
+  it("reads plain issues with get_issue_full_context on the oneshot profile", async () => {
+    const { clientId, clientSecret } = await registerClient();
+    const verifier = "verifier-issue-context-abcdefghijklmnopqrstuv";
+    const code = await authorizeCode(clientId, verifier);
+    const tokenRes = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        client_id: clientId,
+        client_secret: clientSecret,
+        code_verifier: verifier,
+      }),
+    });
+    const { access_token: accessToken } = (await tokenRes.json()) as {
+      access_token: string;
+    };
+    const authHeaders = {
+      authorization: `Bearer ${accessToken}`,
+      "content-type": "application/json",
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/repos/hrygo/demo/issues/895")) {
+          return new Response(
+            JSON.stringify({
+              number: 895,
+              title: "桌面端宿主静默退出后工作区永久重新连接中",
+              state: "open",
+              body: "复现步骤：\n1. 打开工作区\n2. 宿主退出",
+              labels: [{ name: "bug" }],
+              assignees: [{ login: "miniceM" }],
+              comments: 1,
+              user: { login: "miniceM" },
+              created_at: "2026-12-10T09:47:13Z",
+              updated_at: "2026-12-10T10:00:00Z",
+              html_url: "https://github.com/hrygo/demo/issues/895",
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes("/repos/hrygo/demo/issues/895/comments")) {
+          return new Response(
+            JSON.stringify([
+              {
+                user: { login: "alice" },
+                body: "已定位到 renderer 崩溃",
+                created_at: "2026-12-10T09:55:00Z",
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/repos/hrygo/demo/pulls/895")) {
+          return new Response("Not Found", { status: 404 });
+        }
+        return new Response("Upstream error", { status: 500 });
+      }),
+    );
+
+    try {
+      const listRes = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 51, method: "tools/list" }),
+      });
+      const listBody = (await listRes.json()) as {
+        result: { tools: Array<{ name: string }> };
+      };
+      expect(listBody.result.tools.map((tool) => tool.name)).toContain(
+        "get_issue_full_context",
+      );
+
+      const issueRes = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 52,
+          method: "tools/call",
+          params: {
+            name: "get_issue_full_context",
+            arguments: { owner: "hrygo", repo: "demo", issue_number: 895 },
+          },
+        }),
+      });
+      const issueBody = (await issueRes.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      expect(issueBody.result.isError).toBe(false);
+      const text = issueBody.result.content[0].text;
+      expect(text).toContain("Issue #895: 桌面端宿主静默退出后工作区永久重新连接中");
+      expect(text).toContain("复现步骤");
+      expect(text).toContain("@alice");
+      expect(text).toContain("Labels: bug");
+
+      const prRes = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 53,
+          method: "tools/call",
+          params: {
+            name: "get_pr_full_context",
+            arguments: { owner: "hrygo", repo: "demo", pull_number: 895 },
+          },
+        }),
+      });
+      const prBody = (await prRes.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      expect(prBody.result.isError).toBe(true);
+      expect(prBody.result.content[0].text).toContain("get_issue_full_context");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("handles get_pr_full_context, repo_overview, and notification fallback", async () => {
     const { clientId, clientSecret } = await registerClient();
     const verifier = "verifier-pr-overview-abcdefghijklmnopqrstuvwxyz";
@@ -1983,6 +2105,7 @@ describe("Gemini GitHub MCP proxy", () => {
     expect(oneshotList.result.tools.map((t) => t.name)).toEqual([
       "batch_get_file_contents",
       "get_failed_ci_summary",
+      "get_issue_full_context",
       "get_pr_full_context",
       "repo_overview",
       "commit_and_open_pr",
@@ -2004,6 +2127,7 @@ describe("Gemini GitHub MCP proxy", () => {
     expect(oneshotRo.result.tools.map((t) => t.name)).toEqual([
       "batch_get_file_contents",
       "get_failed_ci_summary",
+      "get_issue_full_context",
       "get_pr_full_context",
       "repo_overview",
     ]);

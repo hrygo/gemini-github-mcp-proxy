@@ -40,7 +40,7 @@ export type JsonRpcRequest = {
   params?: Record<string, unknown>;
 };
 
-export const WORKER_VERSION = "2.5.0";
+export const WORKER_VERSION = "2.6.0";
 export const DEFAULT_UPSTREAM_MCP_URL = "https://api.githubcopilot.com/mcp/";
 export const DEFAULT_MAX_OUTPUT_CHARS = 24_000;
 export const HARD_MAX_OUTPUT_CHARS = 100_000;

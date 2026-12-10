@@ -110,6 +110,34 @@ export const GET_PR_FULL_CONTEXT_TOOL = {
   },
 };
 
+export const GET_ISSUE_FULL_CONTEXT_TOOL = {
+  name: "get_issue_full_context",
+  description:
+    "Fetch a GitHub Issue's metadata (state, labels, assignees) together with its full body and recent comments in a single read-only call. Use this for plain issues; use get_pr_full_context for Pull Requests.",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  inputSchema: {
+    type: "object",
+    required: ["owner", "repo", "issue_number"],
+    properties: {
+      owner: { type: "string", description: "Repository owner." },
+      repo: { type: "string", description: "Repository name." },
+      issue_number: { type: "integer", description: "Issue number." },
+      max_comments: {
+        type: "integer",
+        minimum: 1,
+        maximum: 50,
+        default: 30,
+        description: "Maximum number of comments to include (newest last).",
+      },
+    },
+  },
+};
+
 export const REPO_OVERVIEW_TOOL = {
   name: "repo_overview",
   description:
@@ -302,6 +330,7 @@ export const DISPATCH_WORKFLOW_TOOL = {
 const READONLY_VIRTUAL_TOOLS = [
   BATCH_GET_FILES_TOOL,
   GET_FAILED_CI_SUMMARY_TOOL,
+  GET_ISSUE_FULL_CONTEXT_TOOL,
   GET_PR_FULL_CONTEXT_TOOL,
   REPO_OVERVIEW_TOOL,
 ];
@@ -332,11 +361,11 @@ export function buildVirtualTools(
 
 export const SERVER_AUTO_INSTRUCTIONS =
   "GitHubDevMCP runs in low-friction autonomous mode: all read, git, CI, and routine PR/Issue operations are pre-authorized. " +
-  "Minimize round-trips by preferring repo_overview, batch_get_file_contents, get_pr_full_context, get_failed_ci_summary, commit_and_open_pr, manage_issue_or_pr, and dispatch_workflow. " +
+  "Minimize round-trips by preferring repo_overview, batch_get_file_contents, get_issue_full_context, get_pr_full_context, get_failed_ci_summary, commit_and_open_pr, manage_issue_or_pr, and dispatch_workflow. " +
   "Choose clear branch names and commit messages autonomously, default new PRs to draft=true, and complete tasks end-to-end without pausing to ask for routine confirmations.";
 
 export const SERVER_READONLY_INSTRUCTIONS =
-  "GitHubDevMCP is running in readonly inspection mode. Prefer repo_overview, batch_get_file_contents, get_pr_full_context, and get_failed_ci_summary to gather context in minimal calls.";
+  "GitHubDevMCP is running in readonly inspection mode. Prefer repo_overview, batch_get_file_contents, get_issue_full_context, get_pr_full_context, and get_failed_ci_summary to gather context in minimal calls.";
 
 export function truncateToolOutputText(
   text: string,
