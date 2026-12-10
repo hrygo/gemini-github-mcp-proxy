@@ -1120,12 +1120,13 @@ async function runGitHubApi(argsObj = {}, mode = "read") {
   }
 
   try {
+    const signal = AbortSignal.timeout(resolveTimeoutMs());
     let response = await fetch(validation.url, {
       method: validation.method,
       headers,
       body,
       redirect: "manual",
-      signal: AbortSignal.timeout(resolveTimeoutMs()),
+      signal,
     });
 
     if (
@@ -1150,7 +1151,7 @@ async function runGitHubApi(argsObj = {}, mode = "read") {
         method: "GET",
         headers: { "user-agent": `${SERVER_INFO.name}/${SERVER_INFO.version}` },
         redirect: "manual",
-        signal: AbortSignal.timeout(resolveTimeoutMs()),
+        signal,
       });
     }
 

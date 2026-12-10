@@ -478,7 +478,9 @@ describe("GitHub token resolution", () => {
       "gho_explicit_token",
     );
   });
+});
 
+describe("Subprocess and timeout handling", () => {
   it("clamps GH_LOCAL_TIMEOUT_MS and defaults to 25s to beat 30s client deadlines", () => {
     expect(resolveTimeoutMs({})).toBe(25_000);
     expect(resolveTimeoutMs({ GH_LOCAL_TIMEOUT_MS: "1000" })).toBe(5_000);
