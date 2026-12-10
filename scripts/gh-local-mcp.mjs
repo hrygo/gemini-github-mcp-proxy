@@ -28,7 +28,15 @@ export const SERVER_INFO = {
 const PROTOCOL_VERSION = "2024-11-05";
 const DEFAULT_MAX_CHARS = 24_000;
 const HARD_MAX_CHARS = 100_000;
-const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_TIMEOUT_MS = 25_000;
+const MIN_TIMEOUT_MS = 5_000;
+const MAX_TIMEOUT_MS = 300_000;
+
+export function resolveTimeoutMs(env = process.env) {
+  const raw = Number.parseInt(String(env?.GH_LOCAL_TIMEOUT_MS ?? "").trim(), 10);
+  if (!Number.isFinite(raw)) return DEFAULT_TIMEOUT_MS;
+  return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, raw));
+}
 const GITHUB_API_ORIGIN = "https://api.github.com";
 
 const ALLOWED_GIT_REMOTE_ACTIONS = new Set(["fetch", "pull", "push"]);
@@ -988,9 +996,36 @@ export function buildTools(env = process.env) {
   ];
 }
 
-function runBinary(binary, args, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+const MAX_JSON_PRETTY_CHARS = 512_000;
+const TOKEN_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedProcessToken = { value: null, expiresAt: 0 };
+
+function resolveCachedProcessToken() {
+  if (cachedProcessToken.value && Date.now() < cachedProcessToken.expiresAt) {
+    return cachedProcessToken.value;
+  }
+  const token = resolveGitHubToken();
+  if (token) {
+    cachedProcessToken = {
+      value: token,
+      expiresAt: Date.now() + TOKEN_CACHE_TTL_MS,
+    };
+  }
+  return token;
+}
+
+export function runBinary(binary, args, { cwd, timeoutMs = resolveTimeoutMs() } = {}) {
   return new Promise((resolve) => {
-    execFile(
+    let settled = false;
+    let hardTimer;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      resolve(result);
+    };
+
+    const child = execFile(
       binary,
       args,
       {
@@ -1000,23 +1035,50 @@ function runBinary(binary, args, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
         env: {
           ...process.env,
           GIT_TERMINAL_PROMPT: "0",
+          GIT_SSH_COMMAND:
+            process.env.GIT_SSH_COMMAND ||
+            "ssh -o BatchMode=yes -o ConnectTimeout=10",
+          SSH_ASKPASS_REQUIRE: "never",
+          GCM_INTERACTIVE: "never",
           NO_COLOR: "1",
           CLICOLOR: "0",
         },
       },
       (error, stdout, stderr) => {
         if (!error) {
-          resolve({ ok: true, code: 0, stdout, stderr });
+          finish({ ok: true, code: 0, stdout, stderr });
           return;
         }
-        resolve({
+        const timedOut = Boolean(error.killed);
+        const timeoutNote = timedOut
+          ? `\n[gh-local] Command timed out after ${timeoutMs}ms. Check network/SSH/pre-push hooks, increase GH_LOCAL_TIMEOUT_MS, or run git push in a local terminal.`
+          : "";
+        finish({
           ok: false,
           code: typeof error.code === "number" ? error.code : 1,
           stdout: stdout || "",
-          stderr: stderr || error.message,
+          stderr: `${stderr || error.message}${timeoutNote}`.trim(),
         });
       },
     );
+
+    // Guarantee resolution even if a grandchild (e.g. git hook/ssh) keeps stdio open after SIGTERM.
+    hardTimer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore if already exited
+      }
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      finish({
+        ok: false,
+        code: 1,
+        stdout: "",
+        stderr: `[gh-local] Command force-terminated after ${timeoutMs}ms (grandchild kept pipes open). Check network/SSH/pre-push hooks, increase GH_LOCAL_TIMEOUT_MS, or run git push in a local terminal.`,
+      });
+    }, timeoutMs + 1_500);
+    hardTimer.unref?.();
   });
 }
 
@@ -1029,7 +1091,7 @@ async function runGitHubApi(argsObj = {}, mode = "read") {
     };
   }
 
-  const token = resolveGitHubToken();
+  const token = resolveCachedProcessToken();
   if (!token) {
     return {
       isError: true,
@@ -1063,7 +1125,7 @@ async function runGitHubApi(argsObj = {}, mode = "read") {
       headers,
       body,
       redirect: "manual",
-      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+      signal: AbortSignal.timeout(resolveTimeoutMs()),
     });
 
     if (
@@ -1088,14 +1150,22 @@ async function runGitHubApi(argsObj = {}, mode = "read") {
         method: "GET",
         headers: { "user-agent": `${SERVER_INFO.name}/${SERVER_INFO.version}` },
         redirect: "manual",
-        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+        signal: AbortSignal.timeout(resolveTimeoutMs()),
       });
+    }
+
+    if (response.status === 401) {
+      cachedProcessToken = { value: null, expiresAt: 0 };
     }
 
     const rawText = await response.text();
     let displayText = rawText;
     const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-    if (contentType.includes("application/json") && rawText) {
+    if (
+      contentType.includes("application/json") &&
+      rawText &&
+      rawText.length <= MAX_JSON_PRETTY_CHARS
+    ) {
       try {
         displayText = JSON.stringify(JSON.parse(rawText), null, 2);
       } catch {

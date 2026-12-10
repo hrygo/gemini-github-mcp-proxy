@@ -379,6 +379,9 @@ describe("Gemini GitHub MCP proxy", () => {
     expect(response.headers.get("content-security-policy")).toContain(
       "frame-ancestors 'none'",
     );
+    expect(response.headers.get("content-security-policy")).toContain(
+      "form-action 'self' https://oauth-redirect.googleusercontent.com https://gemini.google.com",
+    );
     expect(response.headers.get("x-frame-options")).toBe("DENY");
     const html = await response.text();
     expect(html).toContain("授权 PIN");

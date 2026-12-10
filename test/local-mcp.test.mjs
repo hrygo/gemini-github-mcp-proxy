@@ -10,6 +10,8 @@ import {
   isStrictConfirm,
   readConfiguredTokenFile,
   resolveGitHubToken,
+  resolveTimeoutMs,
+  runBinary,
   SERVER_INFO,
   stripAnsi,
   validateGitFetchArgs,
@@ -475,5 +477,22 @@ describe("GitHub token resolution", () => {
     expect(readConfiguredTokenFile({ GH_TOKEN_FILE: file })).toBe(
       "gho_explicit_token",
     );
+  });
+
+  it("clamps GH_LOCAL_TIMEOUT_MS and defaults to 25s to beat 30s client deadlines", () => {
+    expect(resolveTimeoutMs({})).toBe(25_000);
+    expect(resolveTimeoutMs({ GH_LOCAL_TIMEOUT_MS: "1000" })).toBe(5_000);
+    expect(resolveTimeoutMs({ GH_LOCAL_TIMEOUT_MS: "60000" })).toBe(60_000);
+    expect(resolveTimeoutMs({ GH_LOCAL_TIMEOUT_MS: "999999" })).toBe(300_000);
+  });
+
+  it("terminates and reports a clear timeout error when a subprocess hangs", async () => {
+    const result = await runBinary(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 5000)"],
+      { timeoutMs: 100 },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.stderr).toContain("Command timed out after 100ms");
   });
 });

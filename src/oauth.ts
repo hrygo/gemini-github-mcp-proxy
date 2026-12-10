@@ -22,15 +22,27 @@ const AUTHORIZE_RATE_LIMIT_PERIOD_SECONDS = 60;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-const AUTHORIZATION_HEADERS: Record<string, string> = {
-  "cache-control": "no-store",
-  pragma: "no-cache",
-  "content-security-policy":
-    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-  "referrer-policy": "no-referrer",
-  "x-content-type-options": "nosniff",
-  "x-frame-options": "DENY",
-};
+function authorizationHeaders(env: Env): Record<string, string> {
+  const prefix = env.ALLOWED_REDIRECT_PREFIX || DEFAULT_REDIRECT_PREFIX;
+  let redirectOrigin = "";
+  try {
+    const parsed = new URL(prefix);
+    if (parsed.protocol === "https:") {
+      redirectOrigin = ` ${parsed.origin}`;
+    }
+  } catch {
+    // Ignore malformed custom redirect prefixes; isAllowedRedirect rejects them anyway.
+  }
+  return {
+    "cache-control": "no-store",
+    pragma: "no-cache",
+    "content-security-policy":
+      `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'${redirectOrigin} https://gemini.google.com; base-uri 'none'; frame-ancestors 'none'`,
+    "referrer-policy": "no-referrer",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+  };
+}
 
 function base64url(bytes: Uint8Array | string): string {
   const data = typeof bytes === "string" ? encoder.encode(bytes) : bytes;
@@ -446,7 +458,7 @@ export async function authorizeRequest(request: Request, env: Env): Promise<Resp
     return new Response(authorizationPage(params, "", english), {
       headers: {
         "content-type": "text/html; charset=utf-8",
-        ...AUTHORIZATION_HEADERS,
+        ...authorizationHeaders(env),
       },
     });
   }
@@ -482,7 +494,7 @@ export async function authorizeRequest(request: Request, env: Env): Promise<Resp
       status: 401,
       headers: {
         "content-type": "text/html; charset=utf-8",
-        ...AUTHORIZATION_HEADERS,
+        ...authorizationHeaders(env),
       },
     });
   }
