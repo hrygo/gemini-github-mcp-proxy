@@ -110,6 +110,49 @@ export const GET_PR_FULL_CONTEXT_TOOL = {
   },
 };
 
+export const LIST_ISSUES_TOOL = {
+  name: "list_issues",
+  description:
+    "List a repository's Issues (Pull Requests are filtered out) with number, state, labels, author, comment count and last update. Use it to discover issue numbers before reading one with get_issue_full_context.",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  inputSchema: {
+    type: "object",
+    required: ["owner", "repo"],
+    properties: {
+      owner: { type: "string", description: "Repository owner." },
+      repo: { type: "string", description: "Repository name." },
+      state: {
+        type: "string",
+        enum: ["open", "closed", "all"],
+        default: "open",
+        description: "Issue state filter.",
+      },
+      labels: {
+        type: "string",
+        description: "Comma-separated label names to filter by.",
+      },
+      limit: {
+        type: "integer",
+        minimum: 1,
+        maximum: 50,
+        default: 20,
+        description: "Maximum number of issues to return.",
+      },
+      sort: {
+        type: "string",
+        enum: ["created", "updated", "comments"],
+        default: "created",
+        description: "Sort field; newest first.",
+      },
+    },
+  },
+};
+
 export const GET_ISSUE_FULL_CONTEXT_TOOL = {
   name: "get_issue_full_context",
   description:
@@ -332,6 +375,7 @@ const READONLY_VIRTUAL_TOOLS = [
   GET_FAILED_CI_SUMMARY_TOOL,
   GET_ISSUE_FULL_CONTEXT_TOOL,
   GET_PR_FULL_CONTEXT_TOOL,
+  LIST_ISSUES_TOOL,
   REPO_OVERVIEW_TOOL,
 ];
 
@@ -361,11 +405,11 @@ export function buildVirtualTools(
 
 export const SERVER_AUTO_INSTRUCTIONS =
   "GitHubDevMCP runs in low-friction autonomous mode: all read, git, CI, and routine PR/Issue operations are pre-authorized. " +
-  "Minimize round-trips by preferring repo_overview, batch_get_file_contents, get_issue_full_context, get_pr_full_context, get_failed_ci_summary, commit_and_open_pr, manage_issue_or_pr, and dispatch_workflow. " +
+  "Minimize round-trips by preferring repo_overview, batch_get_file_contents, list_issues, get_issue_full_context, get_pr_full_context, get_failed_ci_summary, commit_and_open_pr, manage_issue_or_pr, and dispatch_workflow. " +
   "Choose clear branch names and commit messages autonomously, default new PRs to draft=true, and complete tasks end-to-end without pausing to ask for routine confirmations.";
 
 export const SERVER_READONLY_INSTRUCTIONS =
-  "GitHubDevMCP is running in readonly inspection mode. Prefer repo_overview, batch_get_file_contents, get_issue_full_context, get_pr_full_context, and get_failed_ci_summary to gather context in minimal calls.";
+  "GitHubDevMCP is running in readonly inspection mode. Prefer repo_overview, batch_get_file_contents, list_issues, get_issue_full_context, get_pr_full_context, and get_failed_ci_summary to gather context in minimal calls.";
 
 export function truncateToolOutputText(
   text: string,

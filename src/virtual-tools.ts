@@ -5,6 +5,7 @@ import {
   GET_FAILED_CI_SUMMARY_TOOL,
   GET_ISSUE_FULL_CONTEXT_TOOL,
   GET_PR_FULL_CONTEXT_TOOL,
+  LIST_ISSUES_TOOL,
   MANAGE_ISSUE_OR_PR_TOOL,
   REPO_OVERVIEW_TOOL,
   truncateToolOutputText,
@@ -401,6 +402,159 @@ async function handleGetFailedCiSummary(
   }
 }
 
+async function handleListIssues(
+  env: Env,
+  rpcId: string | number | null | undefined,
+  args: Record<string, unknown>,
+  maxOutputChars: number,
+  extraHeaders: Record<string, string>,
+): Promise<Response> {
+  const owner = typeof args.owner === "string" ? args.owner.trim() : "";
+  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+  const rawState = typeof args.state === "string" ? args.state.trim() : "open";
+  const state = ["open", "closed", "all"].includes(rawState) ? rawState : "open";
+  const rawSort = typeof args.sort === "string" ? args.sort.trim() : "created";
+  const sort = ["created", "updated", "comments"].includes(rawSort)
+    ? rawSort
+    : "created";
+  const limit = Math.min(parsePositiveInt(args.limit) ?? 20, 50);
+  const labels = typeof args.labels === "string" ? args.labels.trim() : "";
+
+  if (!owner || !repo) {
+    return toolJsonResult(
+      rpcId,
+      "list_issues requires owner and repo.",
+      true,
+      extraHeaders,
+    );
+  }
+
+  const ghHeaders = githubHeaders(env.GITHUB_PAT);
+  const base = repoApiBase(owner, repo);
+  const query = new URLSearchParams({
+    state,
+    sort,
+    direction: "desc",
+    per_page: String(limit),
+  });
+  if (labels) query.set("labels", labels);
+
+  try {
+    const res = await fetch(`${base}/issues?${query.toString()}`, {
+      headers: ghHeaders,
+    });
+    if (!res.ok) {
+      const err = await readGitHubErrorDetail(res);
+      return toolJsonResult(
+        rpcId,
+        `Failed to list issues for ${owner}/${repo} (${err}).`,
+        true,
+        extraHeaders,
+      );
+    }
+
+    const raw = (await res.json()) as Array<Record<string, unknown>>;
+    const issues = raw.filter((item) => !isRecord(item.pull_request));
+    const lines = issues.map((issue) => {
+      const number = String(issue.number ?? "?");
+      const issueState = String(issue.state ?? "");
+      const labelsText = Array.isArray(issue.labels)
+        ? issue.labels
+            .map((label) =>
+              isRecord(label) ? String(label.name ?? "") : String(label),
+            )
+            .filter(Boolean)
+            .join(", ")
+        : "";
+      const author =
+        isRecord(issue.user) && typeof issue.user.login === "string"
+          ? issue.user.login
+          : "unknown";
+      const updated =
+        typeof issue.updated_at === "string" ? issue.updated_at : "";
+      const labelPart = labelsText ? ` [${labelsText}]` : "";
+      return `#${number} (${issueState})${labelPart} ${String(issue.title ?? "")} — @${author}, ${String(issue.comments ?? 0)} comments, updated ${updated}`;
+    });
+
+    const output = [
+      `Issues in ${owner}/${repo} (state=${state}${labels ? `, labels=${labels}` : ""}, sort=${sort}, ${issues.length} shown)`,
+      ...(lines.length > 0 ? lines : ["No issues matched."]),
+      "",
+      "Read one with get_issue_full_context (owner, repo, issue_number).",
+    ].join(String.fromCharCode(10));
+
+    return toolJsonResult(
+      rpcId,
+      truncateToolOutputText(output, maxOutputChars),
+      false,
+      extraHeaders,
+    );
+  } catch (error) {
+    return toolJsonResult(
+      rpcId,
+      `Error listing issues: ${error instanceof Error ? error.message : String(error)}`,
+      true,
+      extraHeaders,
+    );
+  }
+}
+
+function formatIssueContext(
+  issue: Record<string, unknown>,
+  comments: Array<Record<string, unknown>>,
+  issueNumber: number,
+  note?: string,
+): string {
+  const labels = Array.isArray(issue.labels)
+    ? issue.labels
+        .map((label) => (isRecord(label) ? String(label.name ?? "") : String(label)))
+        .filter(Boolean)
+        .join(", ")
+    : "";
+  const assignees = Array.isArray(issue.assignees)
+    ? issue.assignees
+        .map((user) => (isRecord(user) ? String(user.login ?? "") : ""))
+        .filter(Boolean)
+        .join(", ")
+    : "";
+  const author =
+    isRecord(issue.user) && typeof issue.user.login === "string"
+      ? issue.user.login
+      : "unknown";
+  const body =
+    typeof issue.body === "string" && issue.body.trim() ? issue.body : "(no body)";
+  const commentsSection =
+    comments.length > 0
+      ? comments
+          .map((comment) => {
+            const login =
+              isRecord(comment.user) && typeof comment.user.login === "string"
+                ? comment.user.login
+                : "unknown";
+            const created =
+              typeof comment.created_at === "string" ? comment.created_at : "";
+            const text = String(comment.body ?? "").trim() || "(empty)";
+            return `- @${login}${created ? ` (${created})` : ""}: ${text}`;
+          })
+          .join(String.fromCharCode(10, 10))
+      : "No comments.";
+
+  return [
+    ...(note ? [note, ""] : []),
+    `Issue #${issueNumber}: ${String(issue.title ?? "")}`,
+    `State: ${String(issue.state ?? "")}`,
+    `Author: @${author} | Labels: ${labels || "none"} | Assignees: ${assignees || "none"}`,
+    `Comments: ${String(issue.comments ?? comments.length)} | Created: ${String(issue.created_at ?? "")} | Updated: ${String(issue.updated_at ?? "")}`,
+    `URL: ${String(issue.html_url ?? "")}`,
+    "",
+    "## Body",
+    String(body),
+    "",
+    `## Comments (${comments.length} shown)`,
+    commentsSection,
+  ].join(String.fromCharCode(10));
+}
+
 async function handleGetIssueFullContext(
   env: Env,
   rpcId: string | number | null | undefined,
@@ -452,58 +606,16 @@ async function handleGetIssueFullContext(
       await commentsRes.body?.cancel();
     }
 
-    const labels = Array.isArray(issue.labels)
-      ? issue.labels
-          .map((label) => (isRecord(label) ? String(label.name ?? "") : String(label)))
-          .filter(Boolean)
-          .join(", ")
-      : "";
-    const assignees = Array.isArray(issue.assignees)
-      ? issue.assignees
-          .map((user) => (isRecord(user) ? String(user.login ?? "") : ""))
-          .filter(Boolean)
-          .join(", ")
-      : "";
-    const author =
-      isRecord(issue.user) && typeof issue.user.login === "string"
-        ? issue.user.login
-        : "unknown";
     const isPullRequest = isRecord(issue.pull_request);
-    const body =
-      typeof issue.body === "string" && issue.body.trim() ? issue.body : "(no body)";
-    const commentsSection =
-      comments.length > 0
-        ? comments
-            .map((comment) => {
-              const login =
-                isRecord(comment.user) && typeof comment.user.login === "string"
-                  ? comment.user.login
-                  : "unknown";
-              const created =
-                typeof comment.created_at === "string" ? comment.created_at : "";
-              const text = String(comment.body ?? "").trim() || "(empty)";
-              return `- @${login}${created ? ` (${created})` : ""}: ${text}`;
-            })
-            .join("\n\n")
-        : "No comments.";
-
-    const output = [
-      `Issue #${issueNumber}: ${String(issue.title ?? "")}`,
-      `State: ${String(issue.state ?? "")}${isPullRequest ? " (this number is a Pull Request; prefer get_pr_full_context for files and checks)" : ""}`,
-      `Author: @${author} | Labels: ${labels || "none"} | Assignees: ${assignees || "none"}`,
-      `Comments: ${String(issue.comments ?? comments.length)} | Created: ${String(issue.created_at ?? "")} | Updated: ${String(issue.updated_at ?? "")}`,
-      `URL: ${String(issue.html_url ?? "")}`,
-      "",
-      "## Body",
-      String(body),
-      "",
-      `## Comments (${comments.length} shown)`,
-      commentsSection,
-    ].join("\n");
-
+    const note = isPullRequest
+      ? `Note: #${issueNumber} is a Pull Request; prefer get_pr_full_context for files and checks.`
+      : undefined;
     return toolJsonResult(
       rpcId,
-      truncateToolOutputText(output, maxOutputChars),
+      truncateToolOutputText(
+        formatIssueContext(issue, comments, issueNumber, note),
+        maxOutputChars,
+      ),
       false,
       extraHeaders,
     );
@@ -550,6 +662,45 @@ async function handleGetPrFullContext(
     if (!prRes.ok) {
       const err = await readGitHubErrorDetail(prRes);
       await Promise.all([filesRes.body?.cancel(), commentsRes.body?.cancel()]);
+      if (prRes.status === 404) {
+        // The caller may simply have the wrong number: answer with issue
+        // context instead of a dead end, and say which resource it is.
+        const issueRes = await fetch(`${base}/issues/${pullNumber}`, {
+          headers: ghHeaders,
+        });
+        if (issueRes.ok) {
+          const issue = (await issueRes.json()) as Record<string, unknown>;
+          if (!isRecord(issue.pull_request)) {
+            const issueCommentsRes = await fetch(
+              `${base}/issues/${pullNumber}/comments?per_page=15`,
+              { headers: ghHeaders },
+            );
+            let issueComments: Array<Record<string, unknown>> = [];
+            if (issueCommentsRes.ok) {
+              issueComments =
+                (await issueCommentsRes.json()) as Array<Record<string, unknown>>;
+            } else {
+              await issueCommentsRes.body?.cancel();
+            }
+            return toolJsonResult(
+              rpcId,
+              truncateToolOutputText(
+                formatIssueContext(
+                  issue,
+                  issueComments,
+                  pullNumber,
+                  `Note: #${pullNumber} is a plain Issue, not a Pull Request; returning Issue context.`,
+                ),
+                maxOutputChars,
+              ),
+              false,
+              extraHeaders,
+            );
+          }
+        } else {
+          await issueRes.body?.cancel();
+        }
+      }
       return toolJsonResult(
         rpcId,
         `Failed to fetch PR #${pullNumber} (${err}). If #${pullNumber} is a plain issue, call get_issue_full_context instead.`,
@@ -1512,6 +1663,10 @@ export const VIRTUAL_TOOL_DISPATCH: Record<string, VirtualToolEntry> = {
   [GET_PR_FULL_CONTEXT_TOOL.name]: {
     readonlyAllowed: true,
     handler: handleGetPrFullContext,
+  },
+  [LIST_ISSUES_TOOL.name]: {
+    readonlyAllowed: true,
+    handler: handleListIssues,
   },
   [REPO_OVERVIEW_TOOL.name]: {
     readonlyAllowed: true,

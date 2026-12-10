@@ -2,6 +2,17 @@
 
 本文件记录项目的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.7.0] - 2026-12-10
+
+### 新增
+
+- **`list_issues`（只读）**：按 `state` / `labels` / `sort` 列出仓库 Issue，自动过滤 Pull Request，返回编号、状态、标签、作者、评论数与更新时间。用于先发现编号，再用 `get_issue_full_context` 读全文。
+
+### 优化
+
+- **`get_pr_full_context` 不再对普通 Issue 报错**：当 `/pulls/{n}` 返回 404 且该编号是 Issue 时，自动回落为 Issue 上下文并在开头注明，调用方一次即拿到可用结果。
+- `/mcp/oneshot` 聚合工具数 8 → 9，服务器指令同步提示先 `list_issues` 再 `get_issue_full_context`。
+
 ## [2.6.0] - 2026-12-10
 
 ### 新增

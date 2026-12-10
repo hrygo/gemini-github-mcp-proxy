@@ -1341,6 +1341,31 @@ describe("Gemini GitHub MCP proxy", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
+        if (url.includes("/repos/hrygo/demo/issues?")) {
+          return new Response(
+            JSON.stringify([
+              {
+                number: 895,
+                title: "桌面端宿主静默退出后工作区永久重新连接中",
+                state: "open",
+                labels: [{ name: "bug" }],
+                user: { login: "miniceM" },
+                comments: 0,
+                updated_at: "2026-12-10T09:47:13Z",
+              },
+              {
+                number: 890,
+                title: "a pull request",
+                state: "open",
+                pull_request: { url: "https://api.github.com/pulls/890" },
+                user: { login: "bob" },
+                comments: 3,
+                updated_at: "2026-12-10T09:40:00Z",
+              },
+            ]),
+            { status: 200 },
+          );
+        }
         if (url.endsWith("/repos/hrygo/demo/issues/895")) {
           return new Response(
             JSON.stringify({
@@ -1430,8 +1455,33 @@ describe("Gemini GitHub MCP proxy", () => {
       const prBody = (await prRes.json()) as {
         result: { isError: boolean; content: Array<{ text: string }> };
       };
-      expect(prBody.result.isError).toBe(true);
-      expect(prBody.result.content[0].text).toContain("get_issue_full_context");
+      expect(prBody.result.isError).toBe(false);
+      expect(prBody.result.content[0].text).toContain(
+        "is a plain Issue, not a Pull Request",
+      );
+      expect(prBody.result.content[0].text).toContain("Issue #895:");
+
+      const listRes2 = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 54,
+          method: "tools/call",
+          params: {
+            name: "list_issues",
+            arguments: { owner: "hrygo", repo: "demo", limit: 10 },
+          },
+        }),
+      });
+      const listBody2 = (await listRes2.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      expect(listBody2.result.isError).toBe(false);
+      const listText = listBody2.result.content[0].text;
+      expect(listText).toContain("#895 (open) [bug]");
+      expect(listText).toContain("1 shown");
+      expect(listText).not.toContain("#890");
     } finally {
       vi.unstubAllGlobals();
     }
@@ -2107,6 +2157,7 @@ describe("Gemini GitHub MCP proxy", () => {
       "get_failed_ci_summary",
       "get_issue_full_context",
       "get_pr_full_context",
+      "list_issues",
       "repo_overview",
       "commit_and_open_pr",
       "manage_issue_or_pr",
@@ -2129,6 +2180,7 @@ describe("Gemini GitHub MCP proxy", () => {
       "get_failed_ci_summary",
       "get_issue_full_context",
       "get_pr_full_context",
+      "list_issues",
       "repo_overview",
     ]);
 
