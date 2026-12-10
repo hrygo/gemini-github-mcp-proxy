@@ -2,6 +2,21 @@
 
 本文件记录项目的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.4.0] - 2026-12-10
+
+### 新增
+
+- **自检端点 `/healthz`（`/`、`/health` 同路由）**：返回版本、Profile 列表、三项 Secret 的配置状态，以及 `?deep=1` 时对 `GITHUB_PAT` 的在线校验（`api.github.com/rate_limit`，3 秒超时）。响应体只含状态、脱敏细节与 `signingSecret.fingerprint`，不含任何密钥明文。
+- **请求级诊断响应头**：所有 MCP 响应（含 `401`/`413`/`429`/`502`）携带 `x-mcp-trace-id` 与 `server-timing: mcp;dur=<ms>`，并与 `mcp_request` 日志中的 `traceId` 一一对应，客户端侧的超时可定位到具体请求与耗时。
+- **可判定的鉴权失败**：`401` 响应新增 `error_code`（`missing_token` / `invalid_token` / `token_expired`）、`reauth_required`、`resource_metadata` 与 `hint`；`www-authenticate` 仅在令牌确实无效时附带 `error="invalid_token"`，缺令牌时保持 RFC 6750 语义，便于客户端自动进入 OAuth 发现流程。
+
+### 优化
+
+- **授权端点失败可读化**：缺少 PKCE 时返回带 `error_code=pkce_required` 的说明页（明确这是客户端实现问题、不是会话过期）；限流 `429` 与 `503` 增加 `x-mcp-error-code`、`retry-after` 解释，并说明已签发令牌不受影响。
+- **`verify` 验收增强**：新增 `/healthz?deep=1` 与 `error_code=missing_token` 断言，通过后打印签名密钥指纹，便于部署前后比对是否发生密钥轮换。
+
+> 本版本不改变令牌格式：只要 `SIGNING_SECRET` 未轮换，既有授权继续有效，无需重新授权。
+
 ## [2.3.0] - 2026-12-10
 
 ### 新增

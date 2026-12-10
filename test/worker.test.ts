@@ -99,6 +99,135 @@ describe("Gemini GitHub MCP proxy", () => {
     expect(await response.json()).toMatchObject({ status: "ok" });
   });
 
+  it("publishes an actionable health report without leaking secrets", async () => {
+    const response = await call("/healthz");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    const body = (await response.json()) as {
+      status: string;
+      version: string;
+      deep: boolean;
+      checks: Record<string, { ok: boolean; detail: string; fingerprint?: string }>;
+    };
+    expect(body.status).toBe("ok");
+    expect(body.deep).toBe(false);
+    expect(body.checks.githubPat).toMatchObject({ ok: true });
+    expect(body.checks.adminPin).toMatchObject({ ok: true });
+    expect(body.checks.signingSecret.ok).toBe(true);
+    expect(body.checks.signingSecret.fingerprint).toMatch(/^[A-Za-z0-9_-]{12}$/);
+    expect(body.checks.githubApi).toBeUndefined();
+
+    const raw = JSON.stringify(body);
+    expect(raw).not.toContain(env.SIGNING_SECRET);
+    expect(raw).not.toContain(env.GITHUB_PAT);
+    expect(raw).not.toContain(env.ADMIN_PIN);
+  });
+
+  it("keeps the signing-secret fingerprint stable until the secret rotates", async () => {
+    const first = (await (await call("/healthz")).json()) as {
+      checks: { signingSecret: { fingerprint: string } };
+    };
+    const second = (await (await call("/healthz")).json()) as {
+      checks: { signingSecret: { fingerprint: string } };
+    };
+    expect(first.checks.signingSecret.fingerprint).toBe(
+      second.checks.signingSecret.fingerprint,
+    );
+
+    const rotated = (await (
+      await call("/healthz", {}, { SIGNING_SECRET: "rotated-secret" })
+    ).json()) as { checks: { signingSecret: { fingerprint: string } } };
+    expect(rotated.checks.signingSecret.fingerprint).not.toBe(
+      first.checks.signingSecret.fingerprint,
+    );
+  });
+
+  it("degrades the health report when a required secret is missing", async () => {
+    const response = await call("/healthz", {}, { SIGNING_SECRET: "" });
+    const body = (await response.json()) as {
+      status: string;
+      checks: { signingSecret: { ok: boolean } };
+    };
+    expect(body.status).toBe("error");
+    expect(body.checks.signingSecret.ok).toBe(false);
+  });
+
+  it("classifies rejected Bearer tokens for clients and logs", async () => {
+    const missing = await call("/mcp", { method: "POST" });
+    expect(missing.status).toBe(401);
+    expect(missing.headers.get("x-mcp-error-code")).toBe("missing_token");
+    expect(missing.headers.get("www-authenticate")).not.toContain(
+      'error="invalid_token"',
+    );
+    expect(await missing.json()).toMatchObject({
+      error: "unauthorized",
+      error_code: "missing_token",
+      reauth_required: true,
+    });
+
+    const invalid = await call("/mcp", {
+      method: "POST",
+      headers: { authorization: "Bearer not.a.token" },
+    });
+    expect(invalid.status).toBe(401);
+    expect(invalid.headers.get("x-mcp-error-code")).toBe("invalid_token");
+    expect(invalid.headers.get("www-authenticate")).toContain(
+      'error="invalid_token"',
+    );
+    expect(await invalid.json()).toMatchObject({
+      error_code: "invalid_token",
+      reauth_required: true,
+    });
+  });
+
+  it("serves an authenticated oneshot handshake with trace headers", async () => {
+    const { clientId, clientSecret } = await registerClient();
+    const verifier = "test-verifier-with-enough-entropy";
+    const code = await authorizeCode(clientId, verifier);
+    const tokenResponse = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        code_verifier: verifier,
+        client_id: clientId,
+        client_secret: clientSecret,
+      }),
+    });
+    const { access_token: accessToken } = (await tokenResponse.json()) as {
+      access_token: string;
+    };
+
+    const response = await call("/mcp/oneshot", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "test", version: "1" },
+        },
+      }),
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-mcp-trace-id")).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    );
+    expect(response.headers.get("server-timing")).toMatch(/^mcp;dur=\d+$/);
+    expect(response.headers.get("mcp-session-id")).toMatch(/^oneshot-/);
+    expect(await response.json()).toMatchObject({
+      result: { serverInfo: { name: "gemini-github-mcp-proxy-oneshot" } },
+    });
+  });
+
   it("publishes OAuth metadata", async () => {
     const response = await call("/.well-known/oauth-authorization-server");
     expect(response.status).toBe(200);

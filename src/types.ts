@@ -40,7 +40,7 @@ export type JsonRpcRequest = {
   params?: Record<string, unknown>;
 };
 
-export const WORKER_VERSION = "2.3.0";
+export const WORKER_VERSION = "2.4.0";
 export const DEFAULT_UPSTREAM_MCP_URL = "https://api.githubcopilot.com/mcp/";
 export const DEFAULT_MAX_OUTPUT_CHARS = 24_000;
 export const HARD_MAX_OUTPUT_CHARS = 100_000;
@@ -52,8 +52,13 @@ export const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Headers":
     "Authorization, Content-Type, Accept, Mcp-Session-Id, Last-Event-ID, Mcp-Protocol-Version",
   "Access-Control-Expose-Headers":
-    "Mcp-Session-Id, Mcp-Protocol-Version, WWW-Authenticate",
+    "Mcp-Session-Id, Mcp-Protocol-Version, WWW-Authenticate, Server-Timing, X-Mcp-Trace-Id, X-Mcp-Error-Code",
 };
+
+/** Maximum age of a request-scoped diagnostic header value. */
+export const TRACE_ID_HEADER = "x-mcp-trace-id";
+export const SERVER_TIMING_HEADER = "server-timing";
+export const ERROR_CODE_HEADER = "x-mcp-error-code";
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -70,6 +75,26 @@ export function withCors(response: Response): Response {
   for (const [key, value] of Object.entries(CORS_HEADERS)) {
     headers.set(key, value);
   }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/**
+ * Attach request-scoped diagnostics to a response: total server time and a
+ * trace id that also appears in the `mcp_request` log line. Clients that
+ * surface a generic timeout can then be correlated with a concrete request.
+ */
+export function applyRequestDiagnostics(
+  response: Response,
+  diagnostics: { traceId: string; startedAt: number },
+): Response {
+  const headers = new Headers(response.headers);
+  const durationMs = Math.max(0, Date.now() - diagnostics.startedAt);
+  headers.set(SERVER_TIMING_HEADER, `mcp;dur=${durationMs}`);
+  headers.set(TRACE_ID_HEADER, diagnostics.traceId);
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,

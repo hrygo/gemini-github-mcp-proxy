@@ -162,6 +162,21 @@ async function clientSecretFor(env: Env, clientId: string): Promise<string> {
   return base64url(new Uint8Array(signature));
 }
 
+/**
+ * Stable, non-reversible identifier for the signing secret. It changes exactly
+ * when `SIGNING_SECRET` is rotated, which is the moment every previously issued
+ * access token stops verifying — the most common reason a client silently falls
+ * back into an interactive re-authorization it cannot complete.
+ */
+export async function signingSecretFingerprint(env: Env): Promise<string> {
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    await hmacKey(env.SIGNING_SECRET),
+    encoder.encode("signing-secret-fingerprint"),
+  );
+  return base64url(new Uint8Array(signature)).slice(0, 12);
+}
+
 async function verifyClientSecret(
   env: Env,
   clientId: string,
@@ -220,25 +235,35 @@ async function enforceAuthorizeRateLimit(
     if (outcome.success) return null;
   } catch (error) {
     console.error("Authorize rate limiter failed", error);
-    return new Response("Authorization temporarily unavailable", {
-      status: 503,
+    return new Response(
+      "Authorization temporarily unavailable (rate limiter binding failed). Retry in a few seconds. / 授权服务暂时不可用，请几秒后重试。",
+      {
+        status: 503,
+        headers: {
+          "cache-control": "no-store",
+          "content-type": "text/plain; charset=utf-8",
+          "x-content-type-options": "nosniff",
+          "x-mcp-error-code": "rate_limiter_unavailable",
+        },
+      },
+    );
+  }
+
+  return new Response(
+    `Too many authorization attempts from this IP. Retry in ${AUTHORIZE_RATE_LIMIT_PERIOD_SECONDS}s.
+Your existing access token is unaffected — this is a throttle, not an expired session.
+太多授权尝试（每 IP 每分钟 10 次）。请 ${AUTHORIZE_RATE_LIMIT_PERIOD_SECONDS} 秒后重试；已签发的访问令牌不受影响，这不是会话过期。`,
+    {
+      status: 429,
       headers: {
         "cache-control": "no-store",
         "content-type": "text/plain; charset=utf-8",
+        "retry-after": String(AUTHORIZE_RATE_LIMIT_PERIOD_SECONDS),
         "x-content-type-options": "nosniff",
+        "x-mcp-error-code": "rate_limited",
       },
-    });
-  }
-
-  return new Response("Too many authorization attempts. Try again later.", {
-    status: 429,
-    headers: {
-      "cache-control": "no-store",
-      "content-type": "text/plain; charset=utf-8",
-      "retry-after": String(AUTHORIZE_RATE_LIMIT_PERIOD_SECONDS),
-      "x-content-type-options": "nosniff",
     },
-  });
+  );
 }
 
 function prefersEnglish(request: Request): boolean {
@@ -332,6 +357,63 @@ function authorizationPage(
   </main>
 </body>
 </html>`;
+}
+
+/**
+ * Human-readable failure page for the browser-facing authorize endpoint.
+ * Carries a machine-readable code so `wrangler tail` and client logs agree on
+ * the reason instead of collapsing every failure into "authorization failed".
+ */
+function authorizationFailurePage(
+  env: Env,
+  english: boolean,
+  status: number,
+  code: string,
+  title: string,
+  hint: string,
+): Response {
+  const copy = english
+    ? { heading: "Authorization could not start", action: "What to do" }
+    : { heading: "授权未能开始", action: "处理方法" };
+  return new Response(
+    `<!doctype html>
+<html lang="${english ? "en" : "zh-CN"}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>${escapeHtml(title)}</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #0d1117; color: #e6edf3; }
+    main { width: min(520px, 100%); padding: 28px; border: 1px solid #30363d;
+      border-radius: 16px; background: #161b22; }
+    h1 { margin: 0 0 12px; font-size: 1.2rem; }
+    p { color: #9da7b3; line-height: 1.55; margin: 0 0 14px; }
+    code { padding: 2px 6px; border-radius: 5px; background: #0d1117; color: #79c0ff; }
+    .code { font-size: .8rem; color: #8b949e; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>${copy.heading}</h1>
+    <p>${escapeHtml(title)}</p>
+    <p><strong>${copy.action}:</strong> ${escapeHtml(hint)}</p>
+    <p class="code">error_code: <code>${escapeHtml(code)}</code> · http_status: ${status}</p>
+  </main>
+</body>
+</html>`,
+    {
+      status,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "x-mcp-error-code": code,
+        ...authorizationHeaders(env),
+      },
+    },
+  );
 }
 
 export function metadataResponse(request: Request): Response {
@@ -451,9 +533,18 @@ export async function authorizeRequest(request: Request, env: Env): Promise<Resp
       return new Response("Unsupported redirect_uri", { status: 400 });
     }
     if (!hasValidPkce(params)) {
-      return new Response("PKCE S256 code_challenge is required", {
-        status: 400,
-      });
+      return authorizationFailurePage(
+        env,
+        english,
+        400,
+        "pkce_required",
+        english
+          ? "This endpoint requires PKCE (code_challenge_method=S256)."
+          : "该授权端点要求 PKCE（code_challenge_method=S256）。",
+        english
+          ? "This is a client implementation issue, not an expired session. The client must send code_challenge plus code_challenge_method=S256 when opening /authorize; update or re-register the connector, then retry."
+          : "这是客户端实现问题，不是会话过期。客户端打开 /authorize 时必须携带 code_challenge 与 code_challenge_method=S256；请升级或重新注册 Connector 后重试。",
+      );
     }
     return new Response(authorizationPage(params, "", english), {
       headers: {
@@ -482,9 +573,18 @@ export async function authorizeRequest(request: Request, env: Env): Promise<Resp
     return new Response("Unsupported redirect_uri", { status: 400 });
   }
   if (!hasValidPkce(params)) {
-    return new Response("PKCE S256 code_challenge is required", {
-      status: 400,
-    });
+    return authorizationFailurePage(
+      env,
+      english,
+      400,
+      "pkce_required",
+      english
+        ? "This endpoint requires PKCE (code_challenge_method=S256)."
+        : "该授权端点要求 PKCE（code_challenge_method=S256）。",
+      english
+        ? "This is a client implementation issue, not an expired session. The client must send code_challenge plus code_challenge_method=S256 when opening /authorize; update or re-register the connector, then retry."
+        : "这是客户端实现问题，不是会话过期。客户端打开 /authorize 时必须携带 code_challenge 与 code_challenge_method=S256；请升级或重新注册 Connector 后重试。",
+    );
   }
   if (!(await safelyEqual(pin, env.ADMIN_PIN))) {
     const wrongPinMessage = english
@@ -771,10 +871,32 @@ export async function tokenRequest(request: Request, env: Env): Promise<Response
   );
 }
 
+/** Machine-readable reasons a Bearer token was rejected. */
+export type McpAuthErrorCode = "missing_token" | "invalid_token" | "token_expired";
+
+/** Map a token verification failure onto a stable, client-consumable code. */
+export function classifyMcpAuthError(error: unknown): McpAuthErrorCode {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return message === "Expired token" ? "token_expired" : "invalid_token";
+}
+
+/**
+ * Actionable next step per rejection reason. Clients that only surface
+ * "connection timed out" cannot tell a missing token from a rotated signing
+ * secret, so the body carries the answer instead.
+ */
+function authRejectionHint(code: McpAuthErrorCode, authorizeUrl: string): string {
+  if (code === "missing_token") {
+    return `No Bearer token was sent. Complete OAuth once by opening ${authorizeUrl} in a browser and entering the 12-digit ADMIN_PIN; the resulting token stays valid until SIGNING_SECRET changes.`;
+  }
+  return `The stored token no longer verifies (typically after a SIGNING_SECRET rotation). Re-add the connector so the client repeats OAuth at ${authorizeUrl}.`;
+}
+
 export function unauthorizedMcp(
   request: Request,
   detail: string,
   resourcePath = "/mcp",
+  code: McpAuthErrorCode = "missing_token",
 ): Response {
   logAuthRejected({
     path: resourcePath,
@@ -784,13 +906,28 @@ export function unauthorizedMcp(
   });
   const baseUrl = new URL(request.url).origin;
   const metadataSuffix = resourcePath === "/mcp" ? "" : resourcePath;
+  const resourceMetadata = `${baseUrl}/.well-known/oauth-protected-resource${metadataSuffix}`;
   return json(
-    { error: "unauthorized", error_description: detail },
+    {
+      error: "unauthorized",
+      error_code: code,
+      error_description: detail,
+      reauth_required: true,
+      resource_metadata: resourceMetadata,
+      hint: authRejectionHint(code, `${baseUrl}/authorize`),
+    },
     {
       status: 401,
       headers: {
         ...CORS_HEADERS,
-        "www-authenticate": `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource${metadataSuffix}"`,
+        "cache-control": "no-store",
+        "x-mcp-error-code": code,
+        // RFC 6750 §3: omit the error code when credentials are simply absent,
+        // so clients start the discovery flow instead of treating it as a bad token.
+        "www-authenticate":
+          code === "missing_token"
+            ? `Bearer resource_metadata="${resourceMetadata}"`
+            : `Bearer resource_metadata="${resourceMetadata}", error="invalid_token"`,
       },
     },
   );

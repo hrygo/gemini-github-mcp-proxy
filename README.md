@@ -243,6 +243,24 @@ gemini-github-mcp setup --tools get_file_contents,create_branch,create_or_update
 | `/mcp/strict` | 强制 `destructiveHint: true` 于所有写操作 | 需要对每次写入弹窗确认的高谨慎场景 |
 | `/mcp/x/<toolset>` | 仅开启单个上游 toolset（可追加 `/readonly`、`/insiders`、`/auto`、`/unattended`、`/strict`） | 极简上下文专项入口（如 `/mcp/x/actions/readonly`） |
 
+#### 部署自检与客户端超时排查
+
+同一个 Worker 自带自检端点，不需要额外部署：
+
+| 端点 | 返回 |
+| --- | --- |
+| `/healthz`（与 `/`、`/health` 同路由） | 版本、Profile 列表、三项 Secret 的配置状态、`signingSecret.fingerprint` |
+| `/healthz?deep=1` | 额外用 `GITHUB_PAT` 调 `api.github.com/rate_limit`，验证 PAT 仍然有效（3 秒超时） |
+
+响应中不含任何密钥明文；`checks.signingSecret.fingerprint` 在 `SIGNING_SECRET` 轮换后会变化——而一旦轮换，此前签发的所有访问令牌立即失效，客户端必须重新授权。
+
+所有 MCP 响应（含 `401`/`429`/`502`）都带两个诊断头：
+
+- `x-mcp-trace-id`：与 `wrangler tail` 中 `mcp_request` 日志的 `traceId` 一一对应；
+- `server-timing: mcp;dur=<ms>`：服务端实际处理耗时。
+
+`401` 还会返回机器可读的 `error_code`（`missing_token` / `invalid_token` / `token_expired`）与 `hint`。客户端报「连接超时」时，按 [TROUBLESHOOTING](TROUBLESHOOTING.md) 的三步定位，不要先轮换 Secret。
+
 Worker 端还内置 7 个零干扰聚合工具与 3 个自动化工作流 Prompt（`auto_issue_to_pr`、`auto_fix_ci`、`auto_pr_review`），把多步调用压成单次操作：
 - **`repo_overview`**：一次拉取仓库元数据、根目录结构与最近 5 条 commit。
 - **`batch_get_file_contents`**：单次并发读取最多 20 个文件。

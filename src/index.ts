@@ -10,9 +10,11 @@ import {
 } from "./mcp-normalize";
 import {
   authorizeRequest,
+  classifyMcpAuthError,
   metadataResponse,
   protectedResourceResponse,
   registerClient,
+  signingSecretFingerprint,
   tokenRequest,
   unauthorizedMcp,
   verifySignedToken,
@@ -24,6 +26,7 @@ import {
   resolveMaxOutputChars,
 } from "./profile";
 import {
+  applyRequestDiagnostics,
   CORS_HEADERS,
   DEFAULT_MAX_OUTPUT_CHARS,
   DEFAULT_UPSTREAM_MCP_URL,
@@ -70,6 +73,7 @@ const FORWARDED_REQUEST_HEADERS = [
 ];
 
 function logMcpTelemetry(entry: {
+  traceId?: string;
   profile: string;
   method: string;
   tool?: string;
@@ -81,6 +85,7 @@ function logMcpTelemetry(entry: {
   console.log(
     JSON.stringify({
       event: "mcp_request",
+      ...(entry.traceId ? { traceId: entry.traceId } : {}),
       profile: entry.profile,
       method: entry.method,
       ...(entry.tool ? { tool: entry.tool } : {}),
@@ -117,23 +122,35 @@ async function proxyMcp(
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
   const startedAt = Date.now();
+  const traceId = crypto.randomUUID();
+  // Every branch — local, upstream and error — carries the same trace id and
+  // server timing, so a client-side "timeout" can be matched to a real request.
+  const finish = (response: Response): Response =>
+    applyRequestDiagnostics(response, { traceId, startedAt });
   const authorization = request.headers.get("authorization") ?? "";
   if (!authorization.toLowerCase().startsWith("bearer ")) {
-    return unauthorizedMcp(request, "Missing Bearer token", profile.resourcePath);
+    return finish(
+      unauthorizedMcp(request, "Missing Bearer token", profile.resourcePath, "missing_token"),
+    );
   }
   try {
     await verifySignedToken(env, authorization.slice(7).trim(), "access");
   } catch (error) {
-    return unauthorizedMcp(
-      request,
-      error instanceof Error ? error.message : "Invalid Bearer token",
-      profile.resourcePath,
+    return finish(
+      unauthorizedMcp(
+        request,
+        error instanceof Error ? error.message : "Invalid Bearer token",
+        profile.resourcePath,
+        classifyMcpAuthError(error),
+      ),
     );
   }
   if (!env.GITHUB_PAT) {
-    return json(
-      { error: "server_error", error_description: "GITHUB_PAT is not configured" },
-      { status: 503, headers: CORS_HEADERS },
+    return finish(
+      json(
+        { error: "server_error", error_code: "github_pat_missing", error_description: "GITHUB_PAT is not configured" },
+        { status: 503, headers: CORS_HEADERS },
+      ),
     );
   }
 
@@ -142,9 +159,11 @@ async function proxyMcp(
     10,
   );
   if (Number.isFinite(declaredLength) && declaredLength > MAX_REQUEST_BODY_BYTES) {
-    return json(
-      { error: "payload_too_large", error_description: "Request body exceeds 2 MiB limit" },
-      { status: 413, headers: CORS_HEADERS },
+    return finish(
+      json(
+        { error: "payload_too_large", error_code: "payload_too_large", error_description: "Request body exceeds 2 MiB limit" },
+        { status: 413, headers: CORS_HEADERS },
+      ),
     );
   }
 
@@ -198,13 +217,14 @@ async function proxyMcp(
 
   const finishLocal = (response: Response): Response => {
     logMcpTelemetry({
+      traceId,
       profile: profile.resourcePath,
       method: rpcMethod,
       tool: toolName,
       status: response.status,
       startedAt,
     });
-    return response;
+    return finish(response);
   };
 
   const dispatchLocalRpc = async (): Promise<Response | null> => {
@@ -392,6 +412,7 @@ async function proxyMcp(
             { status: 502, headers: CORS_HEADERS },
           );
     logMcpTelemetry({
+      traceId,
       profile: profile.resourcePath,
       method: rpcMethod,
       tool: toolName,
@@ -400,7 +421,7 @@ async function proxyMcp(
       healedSession: Boolean(refreshedSessionId),
       startedAt,
     });
-    return isolatedResponse;
+    return finish(isolatedResponse);
   }
 
   if (upstream.status === 429 && rpcRequest && rpcRequest.id !== undefined) {
@@ -413,6 +434,7 @@ async function proxyMcp(
       effectiveSessionHeaders,
     );
     logMcpTelemetry({
+      traceId,
       profile: profile.resourcePath,
       method: rpcMethod,
       tool: toolName,
@@ -421,7 +443,7 @@ async function proxyMcp(
       healedSession: Boolean(refreshedSessionId),
       startedAt,
     });
-    return rateLimitedResponse;
+    return finish(rateLimitedResponse);
   }
 
   if (
@@ -431,6 +453,7 @@ async function proxyMcp(
   ) {
     await upstream.body?.cancel();
     logMcpTelemetry({
+      traceId,
       profile: profile.resourcePath,
       method: rpcMethod,
       status: 202,
@@ -438,7 +461,7 @@ async function proxyMcp(
       healedSession: Boolean(refreshedSessionId),
       startedAt,
     });
-    return new Response(null, { status: 202, headers: CORS_HEADERS });
+    return finish(new Response(null, { status: 202, headers: CORS_HEADERS }));
   }
 
   const headers = new Headers(CORS_HEADERS);
@@ -464,6 +487,7 @@ async function proxyMcp(
   }
 
   logMcpTelemetry({
+    traceId,
     profile: profile.resourcePath,
     method: rpcMethod,
     tool: toolName,
@@ -473,38 +497,127 @@ async function proxyMcp(
     startedAt,
   });
 
-  return new Response(body, {
-    status: upstream.status,
-    statusText: upstream.statusText,
-    headers,
-  });
+  return finish(
+    new Response(body, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers,
+    }),
+  );
+}
+
+const HEALTH_PROFILES = [
+  "/mcp",
+  "/mcp/all",
+  "/mcp/dev",
+  "/mcp/ci",
+  "/mcp/oneshot",
+  "/mcp/auto",
+  "/mcp/unattended",
+  "/mcp/strict",
+  "/mcp/readonly",
+] as const;
+
+type HealthCheck = { ok: boolean; detail: string; [key: string]: unknown };
+
+/** Optional live check: does `GITHUB_PAT` still authenticate against the GitHub API? */
+async function probeGitHubApi(env: Env): Promise<HealthCheck> {
+  try {
+    const response = await fetch("https://api.github.com/rate_limit", {
+      headers: {
+        authorization: `Bearer ${env.GITHUB_PAT}`,
+        accept: "application/vnd.github+json",
+        "user-agent": "gemini-github-mcp-proxy-healthz",
+      },
+      signal: AbortSignal.timeout(3_000),
+    });
+    await response.body?.cancel();
+    if (response.status === 200) {
+      return { ok: true, detail: "GITHUB_PAT accepted by api.github.com", status: 200 };
+    }
+    if (response.status === 401 || response.status === 403) {
+      return {
+        ok: false,
+        detail: "GITHUB_PAT rejected by api.github.com; recreate the PAT and re-run setup --secrets-only",
+        status: response.status,
+      };
+    }
+    return { ok: false, detail: `api.github.com returned HTTP ${response.status}`, status: response.status };
+  } catch (error) {
+    return {
+      ok: false,
+      detail: `api.github.com unreachable: ${error instanceof Error ? error.message : "unknown error"}`,
+    };
+  }
+}
+
+/**
+ * Configuration self-check. Answers "is this deployment healthy?" without any
+ * credentials in the response, and exposes a stable signing-secret fingerprint
+ * so a token-invalidating rotation is visible from the outside.
+ */
+async function healthReport(
+  request: Request,
+  env: Env,
+): Promise<Record<string, unknown>> {
+  const deep = isTruthyFlag(new URL(request.url).searchParams.get("deep") ?? undefined);
+  const checks: Record<string, HealthCheck> = {
+    githubPat: {
+      ok: Boolean(env.GITHUB_PAT),
+      detail: env.GITHUB_PAT
+        ? "configured; GitHub tools are available"
+        : "missing; every GitHub tool call answers HTTP 503",
+    },
+    adminPin: {
+      ok: Boolean(env.ADMIN_PIN),
+      detail: env.ADMIN_PIN
+        ? `${env.ADMIN_PIN.length} characters configured`
+        : "missing; /authorize cannot mint tokens",
+    },
+    signingSecret: env.SIGNING_SECRET
+      ? {
+          ok: true,
+          detail: "configured",
+          fingerprint: await signingSecretFingerprint(env),
+        }
+      : {
+          ok: false,
+          detail: "missing; previously issued access tokens cannot be verified",
+        },
+  };
+  if (deep && env.GITHUB_PAT) checks.githubApi = await probeGitHubApi(env);
+  const requiredFailed = ["githubPat", "adminPin", "signingSecret"].filter(
+    (name) => !checks[name].ok,
+  );
+  const optionalFailed = checks.githubApi ? !checks.githubApi.ok : false;
+  return {
+    status: requiredFailed.length > 0 ? "error" : optionalFailed ? "degraded" : "ok",
+    service: "gemini-github-mcp-proxy",
+    version: WORKER_VERSION,
+    time: new Date().toISOString(),
+    profiles: HEALTH_PROFILES,
+    annotationMode: env.MCP_ANNOTATION_MODE?.trim().toLowerCase() || "auto",
+    ...(env.UPSTREAM_TOOLSETS?.trim()
+      ? { toolsets: env.UPSTREAM_TOOLSETS.trim() }
+      : {}),
+    checks,
+    deep,
+    hint:
+      "status=ok only proves this Worker is configured. If the client still times out, compare checks.signingSecret.fingerprint across deploys: a changed fingerprint invalidates every issued token, so the client must redo OAuth (open /authorize and enter the 12-digit PIN). Add ?deep=1 to verify GITHUB_PAT against api.github.com.",
+  };
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     try {
-      if (url.pathname === "/" || url.pathname === "/health") {
-        return json({
-          status:
-            env.GITHUB_PAT && env.ADMIN_PIN && env.SIGNING_SECRET ? "ok" : "error",
-          service: "gemini-github-mcp-proxy",
-          profiles: [
-            "/mcp",
-            "/mcp/all",
-            "/mcp/dev",
-            "/mcp/ci",
-            "/mcp/oneshot",
-            "/mcp/auto",
-            "/mcp/unattended",
-            "/mcp/strict",
-            "/mcp/readonly",
-          ],
-          annotationMode:
-            env.MCP_ANNOTATION_MODE?.trim().toLowerCase() || "auto",
-          ...(env.UPSTREAM_TOOLSETS?.trim()
-            ? { toolsets: env.UPSTREAM_TOOLSETS.trim() }
-            : {}),
+      if (
+        url.pathname === "/" ||
+        url.pathname === "/health" ||
+        url.pathname === "/healthz"
+      ) {
+        return json(await healthReport(request, env), {
+          headers: { "cache-control": "no-store" },
         });
       }
       if (url.pathname === "/.well-known/oauth-protected-resource") {

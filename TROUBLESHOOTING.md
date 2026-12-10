@@ -7,7 +7,64 @@ gemini-github-mcp status
 gemini-github-mcp verify
 ```
 
-`gemini-github-mcp status` 会展示本机保存的部署地址、工具范围与线上 `/health` 状态；`gemini-github-mcp verify` 会检查健康状态、OAuth metadata、动态客户端注册和 `/mcp` 的未认证保护。
+`gemini-github-mcp status` 会展示本机保存的部署地址、工具范围与线上 `/health` 状态；`gemini-github-mcp verify` 会检查 `/healthz?deep=1`（含 `GITHUB_PAT` 在线校验）、OAuth metadata、动态客户端注册、`/mcp` 的未认证保护与 `error_code` 契约，并打印签名密钥指纹。
+
+任何 MCP 响应都可以用 `x-mcp-trace-id` + `server-timing` 定位到具体请求，`wrangler tail` 里同一条日志也带同一个 `traceId`。
+
+## 客户端反复超时（`CLIENT_TIMEOUT`，约 25 秒）
+
+现象：Gemini App / Gemini Web 在会话开始时拿不到工具，或刷新工具列表时固定等约 25 秒后报超时，但用 `curl` 打开 Worker 根地址是秒回。
+
+先明确一点：**25 秒是客户端自己的截止时间，不是 Worker 的处理时间**。服务端每个 MCP 响应都带 `server-timing: mcp;dur=<ms>` 与 `x-mcp-trace-id`，可与 `wrangler tail` 里的 `traceId` 对上。
+
+### 1. 证明 Worker 本身不慢
+
+```bash
+curl -fsS "https://<worker>.<subdomain>.workers.dev/healthz?deep=1" | jq
+```
+
+- `status: "ok"`：配置完整、`GITHUB_PAT` 在线可用 → 问题在客户端授权，不是服务端性能。
+- `status: "error"` 或 `checks.githubApi.ok: false`：先修 Secret，见「GitHub PAT 验证失败」。
+
+### 2. 判断是「没带令牌」还是「令牌失效」
+
+```bash
+BASE="https://<worker>.<subdomain>.workers.dev"
+curl -sS -o /dev/null -D - -X POST "$BASE/mcp/oneshot" \
+  -H 'content-type: application/json' -d '{}'
+```
+
+看响应头 `x-mcp-error-code`：
+
+- `missing_token`：客户端没带令牌，首次授权没走完；
+- `invalid_token` / `token_expired`：旧令牌已失效，**必须重新授权**（删掉 Connector 重新添加，并输入 12 位 PIN）。
+
+### 3. 看服务端到底收到了什么
+
+```bash
+npx wrangler tail --name gemini-github-mcp-proxy --format pretty
+```
+
+在 Gemini 里重试一次，对照 `event: mcp_request` 日志：
+
+| 日志表现 | 含义 | 处理 |
+| --- | --- | --- |
+| 一条都没有 | 请求没到边缘（客户端配置 / 网络 / URL 错） | 确认 Connector 地址以 `/mcp` 或 `/mcp/oneshot` 结尾，再查本机代理与 DNS |
+| 只有 `/register`、`/authorize` | 卡在授权，没人及时输入 PIN | 删除 Connector 重新添加，在授权页输入 12 位 PIN |
+| `/mcp/*` 全是 `status: 401` | 令牌失效（多为 `SIGNING_SECRET` 轮换） | 重新授权，见上 |
+| `/mcp/*` 有 `status: 200` 但客户端仍超时 | 客户端解析或网络层问题 | 记录 `traceId` 与 `server-timing` 后提 Issue |
+
+### 为什么突然要求重新授权
+
+`SIGNING_SECRET` 一旦轮换，此前签发的所有 access token 立即验签失败，客户端会静默重走 OAuth；而 OAuth 需要人工输入 PIN，没人输入就以「连接超时」收场。
+
+用指纹确认是否发生过轮换：
+
+```bash
+curl -fsS "https://<worker>.<subdomain>.workers.dev/healthz" | jq -r '.checks.signingSecret.fingerprint'
+```
+
+这个 12 位指纹在每次 `setup --rotate` 之后都会变化，部署前后各记一次即可一眼判断。
 
 ## `gemini-github-mcp setup` 提示 Cloudflare 未登录
 
@@ -156,13 +213,15 @@ gemini-github-mcp client --redirect-uri "<粘贴重定向 URI>"
 
 ## MCP 返回 401
 
-这是预期保护。`/mcp` 必须携带 OAuth access token。
+这是预期保护。`/mcp` 必须携带 OAuth access token。先看响应里的 `error_code`，不要一上来就轮换 Secret：
 
-如果 Gemini 始终返回 401：
+| `error_code` | 含义 | 处理 |
+| --- | --- | --- |
+| `missing_token` | 请求没带 `Authorization: Bearer`（客户端还没走完 OAuth） | 删除并重新添加 Connector，完成授权 |
+| `invalid_token` | 令牌验签失败（多为 `SIGNING_SECRET` 轮换） | 重新授权；不要同时轮换其他 Secret |
+| `token_expired` | 令牌 `exp` 已过（正常部署下为 10 年） | 重新授权 |
 
-1. 删除并重新添加 Connector。
-2. 完成 OAuth 授权。
-3. 如果仍失败，轮换 Secrets 后重试。
+响应体还会给出 `reauth_required`、`resource_metadata` 与 `hint`；`/healthz` 的 `checks.signingSecret.fingerprint` 变化即代表密钥被轮换过。
 
 ## 文件工具只返回 SHA 或“非文本内容”
 

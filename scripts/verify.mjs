@@ -41,6 +41,20 @@ export async function verifyDeployment(baseUrl) {
     throw new Error("Worker 健康检查未通过；请确认三个 Secret 已设置。");
   }
 
+  const healthz = await request("/healthz?deep=1");
+  const healthzBody = await healthz.json();
+  if (healthzBody.status === "error") {
+    const failed = Object.entries(healthzBody.checks ?? {})
+      .filter(([, check]) => !check?.ok)
+      .map(([name]) => name);
+    throw new Error(`/healthz 显示配置不完整：${failed.join(", ") || "未知"}。`);
+  }
+  if (healthzBody.checks?.githubApi && !healthzBody.checks.githubApi.ok) {
+    throw new Error(
+      `GITHUB_PAT 校验失败：${healthzBody.checks.githubApi.detail}`,
+    );
+  }
+
   const resourceResponse = await request("/.well-known/oauth-protected-resource");
   const resource = await resourceResponse.json();
   if (resource.resource !== `${origin}/mcp`) {
@@ -67,6 +81,12 @@ export async function verifyDeployment(baseUrl) {
   );
   if (!unauthorized.headers.get("www-authenticate")?.includes("oauth-protected-resource")) {
     throw new Error("未认证 MCP 响应缺少 OAuth discovery challenge。");
+  }
+  const unauthorizedBody = await unauthorized.json().catch(() => ({}));
+  if (unauthorizedBody.error_code !== "missing_token") {
+    throw new Error(
+      "未认证 MCP 响应缺少 error_code=missing_token（客户端无法区分“缺令牌”与“令牌失效”）。",
+    );
   }
 
   for (const profilePath of ["/mcp/all", "/mcp/readonly"]) {
@@ -126,6 +146,8 @@ export async function verifyDeployment(baseUrl) {
     origin,
     mcpUrl: `${origin}/mcp`,
     checks,
+    signingSecretFingerprint:
+      healthzBody.checks?.signingSecret?.fingerprint ?? "unavailable",
   };
 }
 
@@ -146,6 +168,9 @@ async function main() {
   const result = await verifyDeployment(configuredUrl);
   console.log(`\n部署验收通过：${result.mcpUrl}`);
   for (const check of result.checks) console.log(`  ✓ ${check}`);
+  console.log(
+    `  签名密钥指纹：${result.signingSecretFingerprint}（轮换 SIGNING_SECRET 后会变化，已签发令牌随即失效）`,
+  );
 }
 
 function isDirectEntrypoint() {
