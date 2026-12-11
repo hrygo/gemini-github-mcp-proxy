@@ -236,7 +236,7 @@ gemini-github-mcp setup --tools get_file_contents,create_branch,create_or_update
 | `/mcp/all` | 强制 `X-MCP-Toolsets: all` | 需要全量上游工具（Discussions / Governance / Security 等） |
 | `/mcp/dev` | 精简开发闭环工具集（`default,actions,labels`） | 减少上下文噪音，专注代码修改与 PR |
 | `/mcp/ci` | 精简 CI 排查工具集（`default,actions`） | 专注 Actions 与构建排查 |
-| `/mcp/oneshot` | 仅暴露 10 个强聚合工具（屏蔽 100+ 碎片工具） | **Gemini App 最少弹窗模式**，1~2 次调用完成整个任务 |
+| `/mcp/oneshot` | 仅暴露 12 个强聚合工具（屏蔽 100+ 碎片工具） | **Gemini App 最少弹窗模式**，1~2 次调用完成整个任务 |
 | `/mcp/readonly` | 强制 `X-MCP-Readonly: true` | 代码审查、问题排查（杜绝误写） |
 | `/mcp/auto` | 默认 `auto` 免打扰注解（只读免确认，低风险写操作 `destructiveHint: false`） | 需要区分读写 hint 的常规场景 |
 | `/mcp/unattended` | 对已授权低风险写操作也标注 `readOnlyHint: true` | 在 Gemini App 绕过写工具逐次弹窗，实现全自动闭环（删库仍弹窗） |
@@ -263,10 +263,23 @@ gemini-github-mcp setup --tools get_file_contents,create_branch,create_or_update
 
 授权成功后浏览器会记住本机 30 天（`ggmp_device` 信任 Cookie），30 天内重新添加 Connector 或重装 App 都不会再弹 PIN 表单；轮换 `SIGNING_SECRET` 会同时作废令牌与该 Cookie。
 
-Worker 端还内置 10 个零干扰聚合工具与 3 个自动化工作流 Prompt（`auto_issue_to_pr`、`auto_fix_ci`、`auto_pr_review`），把多步调用压成单次操作：
+Worker 端还内置 12 个零干扰聚合工具与 3 个自动化工作流 Prompt（`auto_issue_to_pr`、`auto_fix_ci`、`auto_pr_review`），把多步调用压成单次操作：
 - **`repo_overview`**：一次拉取仓库元数据、根目录结构与最近 5 条 commit。
 - **`batch_get_file_contents`**：单次并发读取最多 20 个文件。
 - **`list_prs`**：按状态列出 Pull Request（编号、标题、draft、head 分支与 sha、更新时间），用于先发现 PR 编号。
+- **`list_directory`**：按路径逐层浏览仓库目录（`repo_overview` 只看根目录），定位深层文件后再用 `batch_get_file_contents` 读取。
+- **`list_branches`**：列出分支与 head sha、保护状态，用于给 `commit_and_open_pr` 选 base 分支。
+### 用户旅程覆盖（`/mcp/oneshot`）
+
+| 旅程 | 覆盖工具 |
+| --- | --- |
+| 了解仓库 → 定位文件 → 读代码 | `repo_overview` → `list_directory` → `batch_get_file_contents` |
+| 看提交历史 / 判断基线 | `repo_overview`（最近提交）、`list_branches` |
+| 发现问题 → 读 Issue → 处理 | `list_issues` → `get_issue_full_context` → `manage_issue_or_pr` |
+| 发现 PR → 读 diff/评论/CI → 合并 | `list_prs` → `get_pr_full_context` → `manage_issue_or_pr` |
+| CI 失败 → 拿日志 → 重跑 | `get_failed_ci_summary` → `dispatch_workflow` |
+| 改代码 → 建分支 → 开 PR | `batch_get_file_contents` → `commit_and_open_pr` |
+
 - **`list_issues`**：按状态/标签列出仓库 Issue（自动剔除 PR），用于先发现编号。
 - **`get_issue_full_context`**：一次拉取 Issue 元数据（状态、标签、指派）、完整正文与评论（只读）。对普通 Issue 误用 `get_pr_full_context` 时会自动回落并返回 Issue 内容，不再报 404。
 - **`get_pr_full_context`**：一次拉取 PR 详情、变更文件 diff 片段、评论与 Check 状态。

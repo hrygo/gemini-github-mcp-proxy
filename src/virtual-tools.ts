@@ -5,6 +5,8 @@ import {
   GET_FAILED_CI_SUMMARY_TOOL,
   GET_ISSUE_FULL_CONTEXT_TOOL,
   GET_PR_FULL_CONTEXT_TOOL,
+  LIST_BRANCHES_TOOL,
+  LIST_DIRECTORY_TOOL,
   LIST_ISSUES_TOOL,
   LIST_PRS_TOOL,
   MANAGE_ISSUE_OR_PR_TOOL,
@@ -397,6 +399,172 @@ async function handleGetFailedCiSummary(
     return toolJsonResult(
       rpcId,
       `Error summarizing failed CI run: ${error instanceof Error ? error.message : String(error)}`,
+      true,
+      extraHeaders,
+    );
+  }
+}
+
+async function handleListDirectory(
+  env: Env,
+  rpcId: string | number | null | undefined,
+  args: Record<string, unknown>,
+  maxOutputChars: number,
+  extraHeaders: Record<string, string>,
+): Promise<Response> {
+  const owner = typeof args.owner === "string" ? args.owner.trim() : "";
+  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+  const rawPath = typeof args.path === "string" ? args.path.trim() : "";
+  const path = rawPath.replace(/^\/+|\/+$/g, "");
+  const ref = typeof args.ref === "string" ? args.ref.trim() : "";
+
+  if (!owner || !repo) {
+    return toolJsonResult(
+      rpcId,
+      "list_directory requires owner and repo.",
+      true,
+      extraHeaders,
+    );
+  }
+
+  const ghHeaders = githubHeaders(env.GITHUB_PAT);
+  const base = repoApiBase(owner, repo);
+  const query = ref ? `?ref=${encodeURIComponent(ref)}` : "";
+  const url = `${base}/contents/${path}${query}`;
+
+  try {
+    const res = await fetch(url, { headers: ghHeaders });
+    if (res.status === 404) {
+      await res.body?.cancel();
+      return toolJsonResult(
+        rpcId,
+        `Path "${path || "/"}" not found in ${owner}/${repo}${ref ? ` at ${ref}` : ""}.`,
+        true,
+        extraHeaders,
+      );
+    }
+    if (!res.ok) {
+      const err = await readGitHubErrorDetail(res);
+      return toolJsonResult(
+        rpcId,
+        `Failed to list ${path || "/"} in ${owner}/${repo} (${err}).`,
+        true,
+        extraHeaders,
+      );
+    }
+
+    const data = await res.json();
+    if (!Array.isArray(data)) {
+      const entry = data as Record<string, unknown>;
+      const output = [
+        `${String(entry.path ?? path)} is a ${String(entry.type ?? "file")} (${String(entry.size ?? 0)} bytes)`,
+        `URL: ${String(entry.html_url ?? "")}`,
+      ].join(String.fromCharCode(10));
+      return toolJsonResult(
+        rpcId,
+        truncateToolOutputText(output, maxOutputChars),
+        false,
+        extraHeaders,
+      );
+    }
+
+    const entries = data as Array<Record<string, unknown>>;
+    const dirs = entries.filter((entry) => entry.type === "dir");
+    const files = entries.filter((entry) => entry.type !== "dir");
+    const render = (entry: Record<string, unknown>, suffix: string) =>
+      `- ${String(entry.name ?? "")}${suffix}`;
+    const lines = [
+      ...dirs.map((entry) => render(entry, "/")),
+      ...files.map((entry) =>
+        render(entry, ` (${String(entry.type ?? "file")}, ${String(entry.size ?? 0)} bytes)`),
+      ),
+    ];
+
+    const output = [
+      `${owner}/${repo}:${path || "/"}${ref ? `@${ref}` : ""} — ${dirs.length} dirs, ${files.length} files`,
+      ...(lines.length > 0 ? lines : ["Empty directory."]),
+      "",
+      "Read files with batch_get_file_contents (owner, repo, paths).",
+    ].join(String.fromCharCode(10));
+
+    return toolJsonResult(
+      rpcId,
+      truncateToolOutputText(output, maxOutputChars),
+      false,
+      extraHeaders,
+    );
+  } catch (error) {
+    return toolJsonResult(
+      rpcId,
+      `Error listing ${path || "/"}: ${error instanceof Error ? error.message : String(error)}`,
+      true,
+      extraHeaders,
+    );
+  }
+}
+
+async function handleListBranches(
+  env: Env,
+  rpcId: string | number | null | undefined,
+  args: Record<string, unknown>,
+  maxOutputChars: number,
+  extraHeaders: Record<string, string>,
+): Promise<Response> {
+  const owner = typeof args.owner === "string" ? args.owner.trim() : "";
+  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+  const limit = Math.min(parsePositiveInt(args.limit) ?? 30, 100);
+
+  if (!owner || !repo) {
+    return toolJsonResult(
+      rpcId,
+      "list_branches requires owner and repo.",
+      true,
+      extraHeaders,
+    );
+  }
+
+  const ghHeaders = githubHeaders(env.GITHUB_PAT);
+  const base = repoApiBase(owner, repo);
+
+  try {
+    const res = await fetch(`${base}/branches?per_page=${limit}`, {
+      headers: ghHeaders,
+    });
+    if (!res.ok) {
+      const err = await readGitHubErrorDetail(res);
+      return toolJsonResult(
+        rpcId,
+        `Failed to list branches for ${owner}/${repo} (${err}).`,
+        true,
+        extraHeaders,
+      );
+    }
+
+    const branches = (await res.json()) as Array<Record<string, unknown>>;
+    const lines = branches.map((branch) => {
+      const commit = isRecord(branch.commit) ? branch.commit : {};
+      const sha = String(commit.sha ?? "").slice(0, 7);
+      const protectedFlag = branch.protected === true ? " [protected]" : "";
+      return `- ${String(branch.name ?? "?")}${protectedFlag} @${sha}`;
+    });
+
+    const output = [
+      `Branches in ${owner}/${repo} (${branches.length} shown)`,
+      ...(lines.length > 0 ? lines : ["No branches found."]),
+      "",
+      "Use one as the base branch for commit_and_open_pr.",
+    ].join(String.fromCharCode(10));
+
+    return toolJsonResult(
+      rpcId,
+      truncateToolOutputText(output, maxOutputChars),
+      false,
+      extraHeaders,
+    );
+  } catch (error) {
+    return toolJsonResult(
+      rpcId,
+      `Error listing branches: ${error instanceof Error ? error.message : String(error)}`,
       true,
       extraHeaders,
     );
@@ -1761,6 +1929,14 @@ export const VIRTUAL_TOOL_DISPATCH: Record<string, VirtualToolEntry> = {
   [LIST_PRS_TOOL.name]: {
     readonlyAllowed: true,
     handler: handleListPrs,
+  },
+  [LIST_DIRECTORY_TOOL.name]: {
+    readonlyAllowed: true,
+    handler: handleListDirectory,
+  },
+  [LIST_BRANCHES_TOOL.name]: {
+    readonlyAllowed: true,
+    handler: handleListBranches,
   },
   [REPO_OVERVIEW_TOOL.name]: {
     readonlyAllowed: true,

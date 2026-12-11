@@ -110,6 +110,61 @@ export const GET_PR_FULL_CONTEXT_TOOL = {
   },
 };
 
+export const LIST_DIRECTORY_TOOL = {
+  name: "list_directory",
+  description:
+    "List one directory of a repository (files and subdirectories with type and size) at an optional ref. repo_overview only shows the root, so use this to walk into subdirectories before batch_get_file_contents.",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  inputSchema: {
+    type: "object",
+    required: ["owner", "repo"],
+    properties: {
+      owner: { type: "string", description: "Repository owner." },
+      repo: { type: "string", description: "Repository name." },
+      path: {
+        type: "string",
+        description: "Directory path relative to the repository root; omit or \"/\" for the root.",
+      },
+      ref: {
+        type: "string",
+        description: "Branch, tag or commit sha; defaults to the repository default branch.",
+      },
+    },
+  },
+};
+
+export const LIST_BRANCHES_TOOL = {
+  name: "list_branches",
+  description:
+    "List repository branches with head sha and protection flag. Use it to choose the base branch for commit_and_open_pr or a diff, instead of assuming main.",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  inputSchema: {
+    type: "object",
+    required: ["owner", "repo"],
+    properties: {
+      owner: { type: "string", description: "Repository owner." },
+      repo: { type: "string", description: "Repository name." },
+      limit: {
+        type: "integer",
+        minimum: 1,
+        maximum: 100,
+        default: 30,
+        description: "Maximum number of branches to return.",
+      },
+    },
+  },
+};
+
 export const LIST_PRS_TOOL = {
   name: "list_prs",
   description:
@@ -414,6 +469,8 @@ const READONLY_VIRTUAL_TOOLS = [
   GET_FAILED_CI_SUMMARY_TOOL,
   GET_ISSUE_FULL_CONTEXT_TOOL,
   GET_PR_FULL_CONTEXT_TOOL,
+  LIST_BRANCHES_TOOL,
+  LIST_DIRECTORY_TOOL,
   LIST_ISSUES_TOOL,
   LIST_PRS_TOOL,
   REPO_OVERVIEW_TOOL,
@@ -447,11 +504,11 @@ export const SERVER_DISPLAY_NAME = "GitHubProxy";
 
 export const SERVER_AUTO_INSTRUCTIONS =
   "GitHubProxy runs in low-friction autonomous mode: all read, git, CI, and routine PR/Issue operations are pre-authorized. " +
-  "Minimize round-trips by preferring repo_overview, batch_get_file_contents, list_issues, list_prs, get_issue_full_context, get_pr_full_context, get_failed_ci_summary, commit_and_open_pr, manage_issue_or_pr, and dispatch_workflow. " +
+  "Minimize round-trips by preferring repo_overview, list_directory, batch_get_file_contents, list_branches, list_issues, list_prs, get_issue_full_context, get_pr_full_context, get_failed_ci_summary, commit_and_open_pr, manage_issue_or_pr, and dispatch_workflow. " +
   "Choose clear branch names and commit messages autonomously, default new PRs to draft=true, and complete tasks end-to-end without pausing to ask for routine confirmations.";
 
 export const SERVER_READONLY_INSTRUCTIONS =
-  "GitHubProxy is running in readonly inspection mode. Prefer repo_overview, batch_get_file_contents, list_issues, list_prs, get_issue_full_context, get_pr_full_context, and get_failed_ci_summary to gather context in minimal calls.";
+  "GitHubProxy is running in readonly inspection mode. Prefer repo_overview, list_directory, batch_get_file_contents, list_branches, list_issues, list_prs, get_issue_full_context, get_pr_full_context, and get_failed_ci_summary to gather context in minimal calls.";
 
 export function truncateToolOutputText(
   text: string,

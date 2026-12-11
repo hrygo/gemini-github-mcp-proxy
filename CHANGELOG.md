@@ -2,6 +2,17 @@
 
 本文件记录项目的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.9.0] - 2026-12-11
+
+### 新增
+
+- **`list_directory`（只读）**：按路径浏览仓库目录，逐层进入子目录。`repo_overview` 只列根目录，深层文件此前只能靠猜路径。
+- **`list_branches`（只读）**：列出分支、head sha 与保护状态，给 `commit_and_open_pr` 选 base 分支。
+
+### 文档
+
+- README 新增「用户旅程覆盖」表：仓库导航、Issue、PR、CI、开 PR 五条主链路逐段对齐到具体工具，工具数更新为 12。
+
 ## [2.8.0] - 2026-12-11
 
 ### 新增

@@ -1396,6 +1396,24 @@ describe("Gemini GitHub MCP proxy", () => {
             { status: 200 },
           );
         }
+        if (url.includes("/repos/hrygo/demo/contents/src")) {
+          return new Response(
+            JSON.stringify([
+              { name: "index.ts", type: "file", size: 120, path: "src/index.ts" },
+              { name: "lib", type: "dir", path: "src/lib" },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (url.includes("/repos/hrygo/demo/branches")) {
+          return new Response(
+            JSON.stringify([
+              { name: "main", protected: true, commit: { sha: "abc1234567890" } },
+              { name: "feat/x", protected: false, commit: { sha: "def5678901234" } },
+            ]),
+            { status: 200 },
+          );
+        }
         if (url.includes("/repos/hrygo/demo/pulls?")) {
           return new Response(
             JSON.stringify([
@@ -1476,6 +1494,47 @@ describe("Gemini GitHub MCP proxy", () => {
         "is a plain Issue, not a Pull Request",
       );
       expect(prBody.result.content[0].text).toContain("Issue #895:");
+
+      const dirRes = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 56,
+          method: "tools/call",
+          params: {
+            name: "list_directory",
+            arguments: { owner: "hrygo", repo: "demo", path: "src" },
+          },
+        }),
+      });
+      const dirBody = (await dirRes.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      expect(dirBody.result.isError).toBe(false);
+      expect(dirBody.result.content[0].text).toContain("1 dirs, 1 files");
+      expect(dirBody.result.content[0].text).toContain("- lib/");
+      expect(dirBody.result.content[0].text).toContain("index.ts");
+
+      const brRes = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 57,
+          method: "tools/call",
+          params: {
+            name: "list_branches",
+            arguments: { owner: "hrygo", repo: "demo" },
+          },
+        }),
+      });
+      const brBody = (await brRes.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      expect(brBody.result.isError).toBe(false);
+      expect(brBody.result.content[0].text).toContain("main [protected] @abc1234");
+      expect(brBody.result.content[0].text).toContain("feat/x @def5678");
 
       const listPrsRes = await call("/mcp/oneshot", {
         method: "POST",
@@ -2195,6 +2254,8 @@ describe("Gemini GitHub MCP proxy", () => {
       "get_failed_ci_summary",
       "get_issue_full_context",
       "get_pr_full_context",
+      "list_branches",
+      "list_directory",
       "list_issues",
       "list_prs",
       "repo_overview",
@@ -2219,6 +2280,8 @@ describe("Gemini GitHub MCP proxy", () => {
       "get_failed_ci_summary",
       "get_issue_full_context",
       "get_pr_full_context",
+      "list_branches",
+      "list_directory",
       "list_issues",
       "list_prs",
       "repo_overview",
