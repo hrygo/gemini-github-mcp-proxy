@@ -149,7 +149,7 @@ gemini-github-mcp setup --tools all
 
 如果 Connector 名称以已安装应用名开头（例如自定义应用叫 `GitHub Dev MCP`，而内置 `GitHub` 已安装），Gemini 可能先把 `@GitHub` 解析为内置应用，后面的 `Dev MCP` 被当作普通文本，导致自定义应用没有绑定。
 
-名称应使用不与已有应用重名的单个词，例如 `GitHubDevMCP`；不要包含空格、`-`、`_` 或 `.`。其他带空格的应用（如 Google Workspace）通常不受影响，因为它们没有和已有应用重名。
+名称应使用不与已有应用重名的单个词，例如 `GitHubProxy`；不要包含空格、`-`、`_` 或 `.`。其他带空格的应用（如 Google Workspace）通常不受影响，因为它们没有和已有应用重名。
 
 已存在的 Connector：
 
@@ -160,7 +160,7 @@ gemini-github-mcp setup --tools all
 ## Gemini 显示 Connector 已连接，但模型说工具不可用
 
 1. 确认新聊天中先输入 `@`。
-2. 从自动完成菜单选择 `GitHubDevMCP`。
+2. 从自动完成菜单选择 `GitHubProxy`。
 3. 确认没有把名称作为普通文本粘贴。
 4. 优先使用“自动”或 `Neon`。
 5. 新建聊天，避免沿用旧的工具绑定状态。
@@ -194,7 +194,7 @@ gemini-github-mcp client --redirect-uri "<粘贴重定向 URI>"
 授权页约 10 分钟内有效。过期后不要刷新或重复点击旧页面，回到 Gemini：
 
 1. 删除当前自定义 Connector。
-2. 重新添加 `GitHubDevMCP`。
+2. 重新添加 `GitHubProxy`。
 3. 在新弹出的授权页重新输入 PIN。
 
 如果页面仍无反应，检查浏览器是否拦截了弹窗或表单提交，或换一个窗口打开授权页。PIN 正确时 Worker 会返回 `302`；可用 `gemini-github-mcp verify` 确认部署正常。
@@ -276,4 +276,4 @@ gemini-github-mcp setup --rotate
 gemini-github-mcp verify
 ```
 
-然后在 Gemini 中删除并重新添加 `GitHubDevMCP`。`setup --pin-only` 不会使现有令牌失效；`setup --rotate` 会因 `SIGNING_SECRET` 轮换使旧令牌全部失效。
+然后在 Gemini 中删除并重新添加 `GitHubProxy`。`setup --pin-only` 不会使现有令牌失效；`setup --rotate` 会因 `SIGNING_SECRET` 轮换使旧令牌全部失效。

@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 // Gemini may resolve @-mentions against installed apps first. A connector name
 // that starts with an existing app (e.g. GitHub) can be shadowed, so keep the
 // name a unique single token.
-export const CONNECTOR_NAME = "GitHubDevMCP";
+export const CONNECTOR_NAME = "GitHubProxy";
 
 export function configPath() {
   if (process.env.GEMINI_GITHUB_MCP_CONFIG_DIR) {

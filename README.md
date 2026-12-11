@@ -11,7 +11,7 @@
 
 [English quick start](README.en.md)
 
-> **10 分钟内上手**：安装 CLI → 运行 `gemini-github-mcp setup` → 在 Gemini 添加 `GitHubDevMCP`。全程只需一个 Cloudflare 账号和一个 GitHub PAT。
+> **10 分钟内上手**：安装 CLI → 运行 `gemini-github-mcp setup` → 在 Gemini 添加 `GitHubProxy`。全程只需一个 Cloudflare 账号和一个 GitHub PAT。
 
 ## 为什么值得用
 
@@ -103,7 +103,7 @@ gemini-github-mcp setup
 成功后终端会输出：
 
 ```text
-Connector 名称：GitHubDevMCP
+Connector 名称：GitHubProxy
 MCP URL（默认）：https://gemini-github-mcp-proxy.<你的子域>.workers.dev/mcp
 MCP URL（全量）：https://gemini-github-mcp-proxy.<你的子域>.workers.dev/mcp/all
 MCP URL（只读）：https://gemini-github-mcp-proxy.<你的子域>.workers.dev/mcp/readonly
@@ -116,7 +116,7 @@ GitHub MCP Toolsets：all
 ### 第 3 步：接入 Gemini
 
 1. 打开 [Gemini Web](https://gemini.google.com/app) 的 `设置 → 已连接的应用`。
-2. 添加自定义 MCP App，名称填写 `GitHubDevMCP`。
+2. 添加自定义 MCP App，名称填写 `GitHubProxy`。
 3. 填入上一步输出的 `/mcp` 地址。
 4. 完成 OAuth，并输入 12 位授权 PIN。
 5. 使用同一 Google 账号打开 Gemini App，即可复用该 Connector。
@@ -137,7 +137,7 @@ gemini-github-mcp client --redirect-uri "<重定向 URI>"
 
 ### 第 4 步：验证
 
-新建聊天，输入 `@`，从菜单选择 `GitHubDevMCP`，发送：
+新建聊天，输入 `@`，从菜单选择 `GitHubProxy`，发送：
 
 ```text
 列出我最近更新的 5 个仓库，不要修改任何内容。
@@ -145,13 +145,13 @@ gemini-github-mcp client --redirect-uri "<重定向 URI>"
 
 看到仓库列表即接入成功。首次工具调用会请求许可，选择“允许一次”即可。
 
-> 每个新聊天都要重新输入 `@` 并从菜单点选；只在正文手写 `@GitHubDevMCP` 不会绑定工具。
+> 每个新聊天都要重新输入 `@` 并从菜单点选；只在正文手写 `@GitHubProxy` 不会绑定工具。
 
 ### 卡住了？
 
 | 现象 | 处理 |
 |---|---|
-| `@` 菜单里没有 `GitHubDevMCP` | 确认名称唯一、已新建聊天、是从菜单点选而非手打 |
+| `@` 菜单里没有 `GitHubProxy` | 确认名称唯一、已新建聊天、是从菜单点选而非手打 |
 | 授权页点“授权并继续”无反应 | 页面已过期，回 Gemini 重新添加 Connector |
 | 提示“未能自动注册” | 用 `gemini-github-mcp client --redirect-uri` 手动注册 |
 | 模型说工具不可用 | 确认 `@` 已绑定，模式选“自动”或 `Neon` |
@@ -170,7 +170,7 @@ flowchart LR
     web["Gemini Web<br/>首次配置 · 桌面长任务"]
     app["Gemini App<br/>iOS / Android · 独立额度"]
   end
-  web -->|"OAuth 授权 + @GitHubDevMCP"| worker["Cloudflare Worker<br/>OAuth / DCR · Bearer 校验<br/>PAT 注入 · 正文兼容"]
+  web -->|"OAuth 授权 + @GitHubProxy"| worker["Cloudflare Worker<br/>OAuth / DCR · Bearer 校验<br/>PAT 注入 · 正文兼容"]
   app -->|"同一 Google 账号复用连接"| worker
   worker -->|"Bearer + X-MCP-Toolsets / X-MCP-Tools"| mcp["GitHub Remote MCP<br/>api.githubcopilot.com/mcp"]
   mcp --> gh[("GitHub<br/>仓库 · Issue · PR · Actions")]
@@ -276,7 +276,7 @@ Worker 端还内置 9 个零干扰聚合工具与 3 个自动化工作流 Prompt
 
 ### 桌面端可选补位：零依赖本地 stdio MCP（风险分级 `git` + `github_api`）
 
-对于需要把本地 Git 分支推送到远端（绕开沙箱隔离的 Keychain/SSH 凭据）、在未挂载远端 `@GitHubDevMCP` 时建 PR/查 CI 日志，或规避 macOS Seatbelt 对 Go 版 `gh` 的 TLS 限制（`x509: OSStatus -26276`）的场景，本仓库内置了零外部依赖的 Node.js 22+ 本地 stdio MCP 服务，并按 MCP `destructiveHint` 语义做了风险分级，减少日常高频操作的重复确认弹窗：
+对于需要把本地 Git 分支推送到远端（绕开沙箱隔离的 Keychain/SSH 凭据）、在未挂载远端 `@GitHubProxy` 时建 PR/查 CI 日志，或规避 macOS Seatbelt 对 Go 版 `gh` 的 TLS 限制（`x509: OSStatus -26276`）的场景，本仓库内置了零外部依赖的 Node.js 22+ 本地 stdio MCP 服务，并按 MCP `destructiveHint` 语义做了风险分级，减少日常高频操作的重复确认弹窗：
 
 ```bash
 # 作为本地自定义 stdio MCP 启动
@@ -298,21 +298,21 @@ GH_LOCAL_STRICT_CONFIRM=1 gemini-github-mcp local-mcp
 先读后写：
 
 ```text
-@GitHubDevMCP 读取 owner/repo 和相关 Issue。
+@GitHubProxy 读取 owner/repo 和相关 Issue。
 分析现状并给出修改计划，本轮保持只读。
 ```
 
 确认后实施：
 
 ```text
-@GitHubDevMCP 按已确认方案创建新分支，修改目标文件并提交 commit。
+@GitHubProxy 按已确认方案创建新分支，修改目标文件并提交 commit。
 创建 Draft PR，说明变更、验证方式和风险。
 ```
 
 Issue 协作：
 
 ```text
-@GitHubDevMCP 读取 Issue #123，在同一 Issue 回复结论，并关联对应的 Draft PR。
+@GitHubProxy 读取 Issue #123，在同一 Issue 回复结论，并关联对应的 Draft PR。
 ```
 
 需要删除文件、合并 PR、创建仓库、修改 Actions 等能力时，可以直接描述目标与范围。Gemini 会请求对应工具许可，GitHub PAT 则确保操作只能发生在其授权范围内。

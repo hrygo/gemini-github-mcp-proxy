@@ -2,6 +2,12 @@
 
 本文件记录项目的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.7.2] - 2026-12-11
+
+### 变更
+
+- **连接器名称统一为 `GitHubProxy`**：CLI `CONNECTOR_NAME`、`initialize` 指令首句、README / README.en / TROUBLESHOOTING 中的示例与 `@` 用法全部改名，避免出现「CLI 说 GitHubDevMCP、App 里却是另一个名字」的错配。
+
 ## [2.7.1] - 2026-12-10
 
 ### 修复

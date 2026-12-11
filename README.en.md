@@ -11,7 +11,7 @@ Read repositories, edit files, push commits, create pull requests, manage Issues
 
 [中文说明](README.md)
 
-> **Ten minutes to first call**: install the CLI → run `gemini-github-mcp setup` → add `GitHubDevMCP` in Gemini. You only need a Cloudflare account and a GitHub PAT.
+> **Ten minutes to first call**: install the CLI → run `gemini-github-mcp setup` → add `GitHubProxy` in Gemini. You only need a Cloudflare account and a GitHub PAT.
 
 ## Why it is useful
 
@@ -107,7 +107,7 @@ On success, the terminal prints the default `/mcp`, full `/mcp/all`, and read-on
 ### Step 3: Connect Gemini
 
 1. Open [Gemini Web](https://gemini.google.com/app) → Settings → Connected apps.
-2. Add a custom MCP app named `GitHubDevMCP`.
+2. Add a custom MCP app named `GitHubProxy`.
 3. Enter the `/mcp` URL printed by the previous step.
 4. Complete OAuth and enter the 12-digit PIN.
 5. Open Gemini App with the same Google account and reuse the Connector.
@@ -128,7 +128,7 @@ Paste the returned client ID and secret back into the dialog. A current Worker r
 
 ### Step 4: Verify
 
-Open a new chat, type `@`, select `GitHubDevMCP` from the menu, and send:
+Open a new chat, type `@`, select `GitHubProxy` from the menu, and send:
 
 ```text
 List my 5 most recently updated repositories. Do not modify anything.
@@ -136,13 +136,13 @@ List my 5 most recently updated repositories. Do not modify anything.
 
 A repository list means the connection works. The first tool call asks for approval; choose “Allow once”.
 
-> Every new chat needs a fresh `@` selection from the menu. Typing `@GitHubDevMCP` as plain text does not bind the tools.
+> Every new chat needs a fresh `@` selection from the menu. Typing `@GitHubProxy` as plain text does not bind the tools.
 
 ### Stuck?
 
 | Symptom | Fix |
 |---|---|
-| `GitHubDevMCP` is missing from the `@` menu | Confirm the name is unique, start a new chat, and pick it from the menu |
+| `GitHubProxy` is missing from the `@` menu | Confirm the name is unique, start a new chat, and pick it from the menu |
 | “Authorize and continue” does nothing | The page expired; re-add the Connector from Gemini |
 | “Could not register” message | Register manually with `gemini-github-mcp client --redirect-uri` |
 | The model says tools are unavailable | Confirm the `@` binding and use “Auto” or `Neon` mode |
@@ -161,7 +161,7 @@ flowchart LR
     web["Gemini Web<br/>first-time setup · desktop work"]
     app["Gemini App<br/>iOS / Android · separate quota"]
   end
-  web -->|"OAuth grant + @GitHubDevMCP"| worker["Cloudflare Worker<br/>OAuth / DCR · Bearer check<br/>PAT injection · content fix"]
+  web -->|"OAuth grant + @GitHubProxy"| worker["Cloudflare Worker<br/>OAuth / DCR · Bearer check<br/>PAT injection · content fix"]
   app -->|"same Google account reuses it"| worker
   worker -->|"Bearer + X-MCP-Toolsets / X-MCP-Tools"| mcp["GitHub Remote MCP<br/>api.githubcopilot.com/mcp"]
   mcp --> gh[("GitHub<br/>repos · Issues · PRs · Actions")]
@@ -219,7 +219,7 @@ A single Worker also exposes multiple profile paths sharing the same OAuth setup
 
 ### Optional desktop companion: zero-dependency local stdio MCP (risk-tiered `git` + `github_api`)
 
-For desktop workflows that need to push/pull local git branches with host Keychain/SSH credentials, inspect Actions logs, or call GitHub APIs when `@GitHubDevMCP` is not attached — without hitting macOS Seatbelt's Go `trustd` TLS block (`x509: OSStatus -26276`) — this package includes a zero-dependency Node.js 22+ local stdio MCP server with risk-tiered `destructiveHint` annotations to minimize repetitive approval prompts:
+For desktop workflows that need to push/pull local git branches with host Keychain/SSH credentials, inspect Actions logs, or call GitHub APIs when `@GitHubProxy` is not attached — without hitting macOS Seatbelt's Go `trustd` TLS block (`x509: OSStatus -26276`) — this package includes a zero-dependency Node.js 22+ local stdio MCP server with risk-tiered `destructiveHint` annotations to minimize repetitive approval prompts:
 
 ```bash
 gemini-github-mcp local-mcp
@@ -238,12 +238,12 @@ GH_LOCAL_STRICT_CONFIRM=1 gemini-github-mcp local-mcp
 ## Example workflow
 
 ```text
-@GitHubDevMCP Read owner/repo and the related Issue.
+@GitHubProxy Read owner/repo and the related Issue.
 Analyze the current state and propose a plan before writing files.
 ```
 
 ```text
-@GitHubDevMCP Implement the confirmed plan on a new branch, commit the changes,
+@GitHubProxy Implement the confirmed plan on a new branch, commit the changes,
 and open a Draft PR with validation notes and risks.
 ```
 
