@@ -224,7 +224,7 @@ describe("Gemini GitHub MCP proxy", () => {
     expect(response.headers.get("server-timing")).toMatch(/^mcp;dur=\d+$/);
     expect(response.headers.get("mcp-session-id")).toMatch(/^oneshot-/);
     expect(await response.json()).toMatchObject({
-      result: { serverInfo: { name: "gemini-github-mcp-proxy-oneshot" } },
+      result: { serverInfo: { name: "GitHubProxy" } },
     });
   });
 

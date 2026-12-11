@@ -403,6 +403,8 @@ export function buildVirtualTools(
   ];
 }
 
+export const SERVER_DISPLAY_NAME = "GitHubProxy";
+
 export const SERVER_AUTO_INSTRUCTIONS =
   "GitHubProxy runs in low-friction autonomous mode: all read, git, CI, and routine PR/Issue operations are pre-authorized. " +
   "Minimize round-trips by preferring repo_overview, batch_get_file_contents, list_issues, get_issue_full_context, get_pr_full_context, get_failed_ci_summary, commit_and_open_pr, manage_issue_or_pr, and dispatch_workflow. " +

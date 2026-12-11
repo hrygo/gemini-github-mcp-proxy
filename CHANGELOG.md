@@ -2,6 +2,12 @@
 
 本文件记录项目的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.7.3] - 2026-12-11
+
+### 变更
+
+- `serverInfo.name` 改为 `GitHubProxy`：Gemini 的自定义应用显示名取自这个名字（截断、首字母大写后的形态如 `Gemini Github Mcp Proxy Oneshot`），改成与 CLI/文档一致后，`@` 菜单里显示的就是 `GitHubProxy`。注意：已挂载的连接器会缓存旧名，需删除后重新添加。
+
 ## [2.7.2] - 2026-12-11
 
 ### 变更

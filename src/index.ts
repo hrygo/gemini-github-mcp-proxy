@@ -5,6 +5,7 @@ import {
   normalizeGitHubMcpSseLine,
   normalizeSseStream,
   SERVER_AUTO_INSTRUCTIONS,
+  SERVER_DISPLAY_NAME,
   SERVER_READONLY_INSTRUCTIONS,
   truncateToolOutputText,
 } from "./mcp-normalize";
@@ -307,7 +308,7 @@ async function proxyMcp(
                 prompts: { listChanged: false },
               },
               serverInfo: {
-                name: "gemini-github-mcp-proxy-oneshot",
+                name: SERVER_DISPLAY_NAME,
                 version: WORKER_VERSION,
               },
               ...(instructions !== undefined ? { instructions } : {}),
