@@ -110,6 +110,45 @@ export const GET_PR_FULL_CONTEXT_TOOL = {
   },
 };
 
+export const LIST_PRS_TOOL = {
+  name: "list_prs",
+  description:
+    "List a repository's Pull Requests with number, state, draft flag, head branch and sha, author and last update. Use it to discover PR numbers before calling get_pr_full_context or manage_issue_or_pr.",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  inputSchema: {
+    type: "object",
+    required: ["owner", "repo"],
+    properties: {
+      owner: { type: "string", description: "Repository owner." },
+      repo: { type: "string", description: "Repository name." },
+      state: {
+        type: "string",
+        enum: ["open", "closed", "all"],
+        default: "open",
+        description: "Pull request state filter.",
+      },
+      limit: {
+        type: "integer",
+        minimum: 1,
+        maximum: 50,
+        default: 20,
+        description: "Maximum number of pull requests to return.",
+      },
+      sort: {
+        type: "string",
+        enum: ["created", "updated", "popularity", "long-running"],
+        default: "updated",
+        description: "Sort field; newest first.",
+      },
+    },
+  },
+};
+
 export const LIST_ISSUES_TOOL = {
   name: "list_issues",
   description:
@@ -376,6 +415,7 @@ const READONLY_VIRTUAL_TOOLS = [
   GET_ISSUE_FULL_CONTEXT_TOOL,
   GET_PR_FULL_CONTEXT_TOOL,
   LIST_ISSUES_TOOL,
+  LIST_PRS_TOOL,
   REPO_OVERVIEW_TOOL,
 ];
 
@@ -407,11 +447,11 @@ export const SERVER_DISPLAY_NAME = "GitHubProxy";
 
 export const SERVER_AUTO_INSTRUCTIONS =
   "GitHubProxy runs in low-friction autonomous mode: all read, git, CI, and routine PR/Issue operations are pre-authorized. " +
-  "Minimize round-trips by preferring repo_overview, batch_get_file_contents, list_issues, get_issue_full_context, get_pr_full_context, get_failed_ci_summary, commit_and_open_pr, manage_issue_or_pr, and dispatch_workflow. " +
+  "Minimize round-trips by preferring repo_overview, batch_get_file_contents, list_issues, list_prs, get_issue_full_context, get_pr_full_context, get_failed_ci_summary, commit_and_open_pr, manage_issue_or_pr, and dispatch_workflow. " +
   "Choose clear branch names and commit messages autonomously, default new PRs to draft=true, and complete tasks end-to-end without pausing to ask for routine confirmations.";
 
 export const SERVER_READONLY_INSTRUCTIONS =
-  "GitHubProxy is running in readonly inspection mode. Prefer repo_overview, batch_get_file_contents, list_issues, get_issue_full_context, get_pr_full_context, and get_failed_ci_summary to gather context in minimal calls.";
+  "GitHubProxy is running in readonly inspection mode. Prefer repo_overview, batch_get_file_contents, list_issues, list_prs, get_issue_full_context, get_pr_full_context, and get_failed_ci_summary to gather context in minimal calls.";
 
 export function truncateToolOutputText(
   text: string,

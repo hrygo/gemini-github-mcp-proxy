@@ -2,6 +2,16 @@
 
 本文件记录项目的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.8.0] - 2026-12-11
+
+### 新增
+
+- **`list_prs`（只读）**：按 `state` / `sort` / `limit` 列出仓库 Pull Request，返回编号、状态、draft 标记、head 分支与 sha、作者与更新时间。此前 `/mcp/oneshot` 只能按编号读 PR，无法发现编号，定时审查因此无法闭环。
+
+### 文档
+
+- README 工具数更新为 10。
+
 ## [2.7.3] - 2026-12-11
 
 ### 变更

@@ -6,6 +6,7 @@ import {
   GET_ISSUE_FULL_CONTEXT_TOOL,
   GET_PR_FULL_CONTEXT_TOOL,
   LIST_ISSUES_TOOL,
+  LIST_PRS_TOOL,
   MANAGE_ISSUE_OR_PR_TOOL,
   REPO_OVERVIEW_TOOL,
   truncateToolOutputText,
@@ -396,6 +397,95 @@ async function handleGetFailedCiSummary(
     return toolJsonResult(
       rpcId,
       `Error summarizing failed CI run: ${error instanceof Error ? error.message : String(error)}`,
+      true,
+      extraHeaders,
+    );
+  }
+}
+
+async function handleListPrs(
+  env: Env,
+  rpcId: string | number | null | undefined,
+  args: Record<string, unknown>,
+  maxOutputChars: number,
+  extraHeaders: Record<string, string>,
+): Promise<Response> {
+  const owner = typeof args.owner === "string" ? args.owner.trim() : "";
+  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+  const rawState = typeof args.state === "string" ? args.state.trim() : "open";
+  const state = ["open", "closed", "all"].includes(rawState) ? rawState : "open";
+  const rawSort = typeof args.sort === "string" ? args.sort.trim() : "updated";
+  const sort = ["created", "updated", "popularity", "long-running"].includes(rawSort)
+    ? rawSort
+    : "updated";
+  const limit = Math.min(parsePositiveInt(args.limit) ?? 20, 50);
+
+  if (!owner || !repo) {
+    return toolJsonResult(
+      rpcId,
+      "list_prs requires owner and repo.",
+      true,
+      extraHeaders,
+    );
+  }
+
+  const ghHeaders = githubHeaders(env.GITHUB_PAT);
+  const base = repoApiBase(owner, repo);
+  const query = new URLSearchParams({
+    state,
+    sort,
+    direction: "desc",
+    per_page: String(limit),
+  });
+
+  try {
+    const res = await fetch(`${base}/pulls?${query.toString()}`, {
+      headers: ghHeaders,
+    });
+    if (!res.ok) {
+      const err = await readGitHubErrorDetail(res);
+      return toolJsonResult(
+        rpcId,
+        `Failed to list pull requests for ${owner}/${repo} (${err}).`,
+        true,
+        extraHeaders,
+      );
+    }
+
+    const pulls = (await res.json()) as Array<Record<string, unknown>>;
+    const lines = pulls.map((pull) => {
+      const number = String(pull.number ?? "?");
+      const pullState = String(pull.state ?? "");
+      const draft = pull.draft === true ? " draft" : "";
+      const head = isRecord(pull.head) ? pull.head : {};
+      const headRef = String(head.ref ?? "?");
+      const headSha = String(head.sha ?? "").slice(0, 7);
+      const author =
+        isRecord(pull.user) && typeof pull.user.login === "string"
+          ? pull.user.login
+          : "unknown";
+      const updated =
+        typeof pull.updated_at === "string" ? pull.updated_at : "";
+      return `#${number} (${pullState}${draft}) ${String(pull.title ?? "")} — @${author}, head ${headRef}${headSha ? `@${headSha}` : ""}, updated ${updated}`;
+    });
+
+    const output = [
+      `Pull requests in ${owner}/${repo} (state=${state}, sort=${sort}, ${pulls.length} shown)`,
+      ...(lines.length > 0 ? lines : ["No pull requests matched."]),
+      "",
+      "Read one with get_pr_full_context (owner, repo, pull_number).",
+    ].join(String.fromCharCode(10));
+
+    return toolJsonResult(
+      rpcId,
+      truncateToolOutputText(output, maxOutputChars),
+      false,
+      extraHeaders,
+    );
+  } catch (error) {
+    return toolJsonResult(
+      rpcId,
+      `Error listing pull requests: ${error instanceof Error ? error.message : String(error)}`,
       true,
       extraHeaders,
     );
@@ -1667,6 +1757,10 @@ export const VIRTUAL_TOOL_DISPATCH: Record<string, VirtualToolEntry> = {
   [LIST_ISSUES_TOOL.name]: {
     readonlyAllowed: true,
     handler: handleListIssues,
+  },
+  [LIST_PRS_TOOL.name]: {
+    readonlyAllowed: true,
+    handler: handleListPrs,
   },
   [REPO_OVERVIEW_TOOL.name]: {
     readonlyAllowed: true,

@@ -1396,6 +1396,22 @@ describe("Gemini GitHub MCP proxy", () => {
             { status: 200 },
           );
         }
+        if (url.includes("/repos/hrygo/demo/pulls?")) {
+          return new Response(
+            JSON.stringify([
+              {
+                number: 77,
+                title: "feat: draft flow",
+                state: "open",
+                draft: true,
+                head: { ref: "feat/draft", sha: "abc1234567890" },
+                user: { login: "flyyang" },
+                updated_at: "2026-12-11T02:10:00Z",
+              },
+            ]),
+            { status: 200 },
+          );
+        }
         if (url.endsWith("/repos/hrygo/demo/pulls/895")) {
           return new Response("Not Found", { status: 404 });
         }
@@ -1460,6 +1476,28 @@ describe("Gemini GitHub MCP proxy", () => {
         "is a plain Issue, not a Pull Request",
       );
       expect(prBody.result.content[0].text).toContain("Issue #895:");
+
+      const listPrsRes = await call("/mcp/oneshot", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 55,
+          method: "tools/call",
+          params: {
+            name: "list_prs",
+            arguments: { owner: "hrygo", repo: "demo", state: "open" },
+          },
+        }),
+      });
+      const listPrsBody = (await listPrsRes.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      expect(listPrsBody.result.isError).toBe(false);
+      const prsText = listPrsBody.result.content[0].text;
+      expect(prsText).toContain("#77 (open draft) feat: draft flow");
+      expect(prsText).toContain("head feat/draft@abc1234");
+      expect(prsText).toContain("1 shown");
 
       const listRes2 = await call("/mcp/oneshot", {
         method: "POST",
@@ -2158,6 +2196,7 @@ describe("Gemini GitHub MCP proxy", () => {
       "get_issue_full_context",
       "get_pr_full_context",
       "list_issues",
+      "list_prs",
       "repo_overview",
       "commit_and_open_pr",
       "manage_issue_or_pr",
@@ -2181,6 +2220,7 @@ describe("Gemini GitHub MCP proxy", () => {
       "get_issue_full_context",
       "get_pr_full_context",
       "list_issues",
+      "list_prs",
       "repo_overview",
     ]);
 
