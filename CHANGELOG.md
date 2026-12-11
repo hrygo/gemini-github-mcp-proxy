@@ -2,6 +2,12 @@
 
 本文件记录项目的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.9.1] - 2026-12-11
+
+### 修复
+
+- **`get_pr_full_context` 补齐 Reviews**：此前只读 PR 评论（`/issues/{n}/comments`），不读评审提交（`/pulls/{n}/reviews`），导致「Request changes / P2 意见」这类阻断信息在工具输出里完全不可见。现在追加 `## Reviews (n)`，按 `@作者 [状态]` 输出评审正文（空正文与纯 DISMISSED 不计入）。
+
 ## [2.9.0] - 2026-12-11
 
 ### 新增

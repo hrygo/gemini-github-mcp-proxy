@@ -1635,6 +1635,19 @@ describe("Gemini GitHub MCP proxy", () => {
             { status: 200 },
           );
         }
+        if (url.includes("/pulls/9/reviews")) {
+          return new Response(
+            JSON.stringify([
+              {
+                user: { login: "hrygo" },
+                state: "COMMENTED",
+                body: "### PR Review 意见（#784）\n\n- **[P2] 文档编号冲突**",
+              },
+              { user: { login: "hrygo" }, state: "DISMISSED", body: "" },
+            ]),
+            { status: 200 },
+          );
+        }
         if (url.includes("/issues/9/comments")) {
           return new Response(
             JSON.stringify([{ user: { login: "alice" }, body: "LGTM" }]),
@@ -1702,6 +1715,9 @@ describe("Gemini GitHub MCP proxy", () => {
       expect(prBody.result.content[0].text).toContain("PR #9: feat: auto");
       expect(prBody.result.content[0].text).toContain("src/index.ts");
       expect(prBody.result.content[0].text).toContain("@alice: LGTM");
+      expect(prBody.result.content[0].text).toContain("## Reviews (1)");
+      expect(prBody.result.content[0].text).toContain("[COMMENTED]");
+      expect(prBody.result.content[0].text).toContain("[P2] 文档编号冲突");
 
       const overviewRes = await call("/mcp", {
         method: "POST",

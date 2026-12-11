@@ -911,15 +911,20 @@ async function handleGetPrFullContext(
   const base = repoApiBase(owner, repo);
 
   try {
-    const [prRes, filesRes, commentsRes] = await Promise.all([
+    const [prRes, filesRes, commentsRes, reviewsRes] = await Promise.all([
       fetch(`${base}/pulls/${pullNumber}`, { headers: ghHeaders }),
       fetch(`${base}/pulls/${pullNumber}/files?per_page=30`, { headers: ghHeaders }),
       fetch(`${base}/issues/${pullNumber}/comments?per_page=15`, { headers: ghHeaders }),
+      fetch(`${base}/pulls/${pullNumber}/reviews?per_page=20`, { headers: ghHeaders }),
     ]);
 
     if (!prRes.ok) {
       const err = await readGitHubErrorDetail(prRes);
-      await Promise.all([filesRes.body?.cancel(), commentsRes.body?.cancel()]);
+      await Promise.all([
+        filesRes.body?.cancel(),
+        commentsRes.body?.cancel(),
+        reviewsRes.body?.cancel(),
+      ]);
       if (prRes.status === 404) {
         // The caller may simply have the wrong number: answer with issue
         // context instead of a dead end, and say which resource it is.
@@ -981,6 +986,18 @@ async function handleGetPrFullContext(
     } else {
       await commentsRes.body?.cancel();
     }
+
+    // Review submissions (approve / request changes / comment) carry the
+    // blocking findings; they come from a different endpoint than comments.
+    let reviews: Array<Record<string, unknown>> = [];
+    if (reviewsRes.ok) {
+      reviews = (await reviewsRes.json()) as Array<Record<string, unknown>>;
+    } else {
+      await reviewsRes.body?.cancel();
+    }
+    const reviewBodies = reviews.filter(
+      (review) => String(review.body ?? "").trim().length > 0,
+    );
 
     const headSha =
       isRecord(pr.head) && typeof pr.head.sha === "string" ? pr.head.sha : "";
@@ -1049,6 +1066,19 @@ async function handleGetPrFullContext(
       "",
       `## Recent Comments (${comments.length})`,
       commentsSection,
+      "",
+      `## Reviews (${reviewBodies.length})`,
+      reviewBodies.length > 0
+        ? reviewBodies
+            .map((review) => {
+              const author =
+                isRecord(review.user) && typeof review.user.login === "string"
+                  ? review.user.login
+                  : "unknown";
+              return `- @${author} [${String(review.state ?? "COMMENTED")}]: ${truncateToolOutputText(String(review.body ?? ""), 600)}`;
+            })
+            .join("\n")
+        : "No review submissions.",
     ].join("\n");
 
     return toolJsonResult(
